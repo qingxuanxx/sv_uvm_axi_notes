@@ -1,74 +1,32 @@
-# UVM实战 第 4 章学习笔记：UVM 中的 TLM1.0 通信
-
-在 TLM 连接中，PORT 发起调用，EXPORT 可以转发调用，IMP 把调用交给组件中的方法。例如，调用 `get()` 的一方发出请求，事务从实现端返回。
-
----
-
-## 4.0 本章定位
-
-| 章节 | 核心问题 |
-|------|----------|
-| 4.1 | TLM、put/get/transport、PORT/EXPORT 是什么 |
-| 4.2 | PORT、EXPORT、IMP 可以怎样连接 |
-| 4.3 | analysis、多个 IMP 和 FIFO 应该怎样选择 |
-
-### TLM 调用中的角色
-
-- PORT 是主动发起调用的一端。
-- EXPORT 将接口向外暴露，可把调用转发到下一层。
-- IMP 将调用交给实现了相应方法的组件。
-- 调用 `put()` 向对方发送事务，调用 `get()` 从对方取回事务。
-- analysis 表示广播，发送者不关心有几个订阅者。
-
----
+# UVM实战 第4章 UVM中的TLM1.0通信
 
 ## 4.1 TLM1.0
+
 ### 4.1.1 验证平台内部的通信
-component 之间需要交换 transaction，例如 monitor 把采集结果传给 scoreboard。
 
-**不推荐的通信方式**
+假设 monitor 收到一帧，最直接的办法是把它存到 scoreboard 的一个变量里。
 
-| 方式 | 问题 |
-|------|------|
-| 全局变量 | 任意代码都可修改，来源和时序不可控 |
-| 直接访问 public 成员 | 发送者必须持有接收者句柄，耦合过强 |
-| 共享 config object | 需要第三方分发，仍可能被其他组件误改 |
-| 自建 mailbox/semaphore | 能实现，但每个项目都要重复编写协议 |
-
-直接访问 scoreboard：
 ```systemverilog
 class my_monitor extends uvm_monitor;
-    my_scoreboard scb;            // [1] monitor 握着 scoreboard 的句柄
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    my_scoreboard scb;            // 需要事先取得 scoreboard 的句柄
     task send(packet tr);
-        scb.received_tr = tr;      // [2] 直接塞进别人的 public 字段
+        scb.received_tr = tr;
     endtask
 endclass
 ```
-两个问题：
 
-1. **类型耦合**：`my_scoreboard scb`——monitor 必须知道 scoreboard 的**具体类名**。明天 scoreboard 改名、换实现（比如换成继承类），monitor 要跟着改；
-2. **边界不清**：`scb.received_tr = tr`——monitor 直接写别人的字段，**scoreboard 内部怎么存数据、怎么处理，被 monitor 越权干涉了**。边界一破，出 bug 时责任说不清。
+问题在第二帧到来时出现了。如果 scoreboard 还没取走第一帧，第二次赋值就把第一帧覆盖了。改成队列可以防止覆盖，但 monitor 还得知道 scoreboard 里面用哪个队列、调用哪个方法。
 
-**TLM 通道的价值**
-标准 TLM 通道只暴露约定操作：
-
-- 发送者只能执行端口支持的操作。
-- 接收者只需实现规定接口。
-- transaction 类型在编译时检查。
-- 支持 blocking/nonblocking。
-- 支持层次转发、广播和 FIFO 缓冲。
-
-```text
-monitor --transaction/TLM--> scoreboard
-
-monitor 不需要知道 scoreboard 内部队列、比较器和统计变量。
-```
+TLM 把双方的约定放在端口上。只要两边约好传什么类型的报文、支持哪些操作，接收者就可以自己决定如何保存和处理。
 
 ---
 
-### 4.1.2 TLM 的定义
-TLM 是 Transaction Level Modeling，即事务级建模。
-它关注一笔完整 transaction，而不是 pin 级每个时钟和比特。
+### 4.1.2 TLM的定义
+
+TLM 是 Transaction Level Modeling，中文常译作“事务级建模”。比如把一帧以太网报文当成一个对象来传，驱动和采样时的时钟、引脚电平留给 driver 和 monitor 处理。
 
 | 抽象层级 | 传递内容 | 典型位置 |
 |----------|----------|----------|
@@ -78,6 +36,7 @@ TLM 是 Transaction Level Modeling，即事务级建模。
 UVM 支持 TLM1.0 和 TLM2.0，本章讨论 TLM1.0。
 
 **put 操作**
+
 发起者 A 把 transaction 发送给目标 B。
 
 ```text
@@ -86,6 +45,7 @@ UVM 支持 TLM1.0 和 TLM2.0，本章讨论 TLM1.0。
 ```
 
 **get 操作**
+
 发起者 A 主动向目标 B 索取 transaction。
 
 ```text
@@ -96,6 +56,7 @@ UVM 支持 TLM1.0 和 TLM2.0，本章讨论 TLM1.0。
 虽然数据从 B 流向 A，但发起调用的仍是 A，所以 A 使用 PORT。
 
 **transport 操作**
+
 发起者先发送 request，再取得 response。
 
 ```text
@@ -106,6 +67,7 @@ A(PORT) <--response-- B(IMP)
 transport 可理解为一次 request-response 操作。
 
 **PORT/EXPORT 描述控制流**
+
 下表列出三种操作的调用方向和数据方向。
 
 | 操作 | 发起者 | 发起端 | transaction 方向 |
@@ -116,44 +78,17 @@ transport 可理解为一次 request-response 操作。
 
 ---
 
-### 4.1.3 UVM 中的 PORT 与 EXPORT
+### 4.1.3 UVM中的PORT与EXPORT
+
 端口名称由“阻塞性质 + 操作 + 角色”组成。
 
 ```text
 uvm_<blocking/nonblocking>_<put/get/...>_<port/export/imp>
 ```
 
-**常用 PORT**
-```systemverilog
-// put：调用者把 transaction 推给下游。
-uvm_blocking_put_port       #(T);
-uvm_nonblocking_put_port    #(T);
-uvm_put_port                #(T);
+例如 `uvm_blocking_get_port #(packet) p;` 表示调用者可以通过 `p.get(tr)` 取得一个 packet。没有数据时，调用它的进程可以停在这句上。改成 `uvm_nonblocking_get_port`，调用者要用 `try_get`，返回值说明这次有没有拿到。
 
-// get/peek：调用者主动从对端取数据；peek 不消费队头。
-uvm_blocking_get_port       #(T);
-uvm_nonblocking_get_port    #(T);
-uvm_get_port                #(T);
-uvm_blocking_peek_port      #(T);
-uvm_nonblocking_peek_port   #(T);
-uvm_peek_port               #(T);
-uvm_blocking_get_peek_port  #(T);
-uvm_nonblocking_get_peek_port #(T);
-uvm_get_peek_port           #(T);
-
-// transport：一次调用同时包含 request 和 response。
-uvm_blocking_transport_port #(REQ, RSP);
-uvm_nonblocking_transport_port #(REQ, RSP);
-uvm_transport_port          #(REQ, RSP);
-```
-
-**常用 EXPORT**
-EXPORT 与上述 PORT 一一对应，只需把后缀替换为 `_export`。
-```systemverilog
-uvm_blocking_put_export       #(T);
-uvm_blocking_get_export       #(T);
-uvm_blocking_transport_export #(REQ, RSP);
-```
+在另一侧，相应的 `uvm_blocking_get_export #(packet)` 可以把接口从子组件引到父组件。端口名字里不带 blocking 或 nonblocking 的组合类型通常支持两组操作。
 
 **端口类型的能力**
 
@@ -174,38 +109,62 @@ uvm_blocking_transport_export #(REQ, RSP);
 
 ---
 
-## 4.2 UVM 中各种端口的互连
-### 4.2.1 PORT 与 EXPORT 的连接
-连接由高控制优先级一方调用：
+## 4.2 UVM中各种端口的互连
+
+### 4.2.1 PORT与EXPORT的连接
+
+两个同级组件之间，调用方的 PORT 连接到提供方的 EXPORT。
+
 ```systemverilog
-A_port.connect(B_export);        // [1] 正确：PORT 主动连 EXPORT
-// B_export.connect(A_port);     // [2] 错误方向
+A_port.connect(B_export);        // 正确：PORT 主动连 EXPORT
+// B_export.connect(A_port);     // 错误方向
 ```
 
-**连接由"高控制优先级"一方发起**——PORT（发起端）主动去 connect 后面的 EXPORT/IMP。方向反了会报错。
+`A_port.connect(B_export)` 表示 A 请求使用 B 提供的接口。即使用 `get` 从 B 拿数据，这条语句也照样写。
 
-**端口也要 new 和创建（和组件一样）**
+**创建端口**
 
-**TLM 端口不是自动存在的，要在 build_phase 里 new**（带名字 + parent）：
+声明端口只得到一个句柄。可以在构造函数或 `build_phase` 中创建它，在 `connect_phase` 进行连接。下面几个例子传递的都是同一种 `packet`。先用一个字节来表示内容，发送时可以随机生成，接收时可以复制和打印。
+
+```systemverilog
+class packet extends uvm_sequence_item;
+    rand bit [7:0] data;
+
+    `uvm_object_utils_begin(packet)
+        `uvm_field_int(data, UVM_ALL_ON)
+    `uvm_object_utils_end
+
+    function new(string name = "packet");
+        super.new(name);
+    endfunction
+endclass
+```
+
+在发送组件中，`out_port` 用来调用接收方的 `put`。
 
 ```systemverilog
 class producer extends uvm_component;
-    uvm_blocking_put_port #(packet) out_port;  // [1] 声明
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    uvm_blocking_put_port #(packet) out_port;  // 声明
 
     `uvm_component_utils(producer)
 
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
-        out_port = new("out_port", this);  // [2] 创建！端口也是组件树的一部分
+        out_port = new("out_port", this);
     endfunction
+    extern virtual task main_phase(uvm_phase phase);
 endclass
 ```
 
-EXPORT 同理（`uvm_blocking_put_export #(packet) in_export;` + `new("in_export", this)`）。**忘 new = null 引用，连接时崩**。
+EXPORT 也要创建。遇到 `connect` 空句柄错误，先检查连接两侧是否都执行了 `new`。
 
 **min_size 与 max_size**
 
-PORT 构造函数还可限定连接数量：
+上面的 `uvm_blocking_put_port` 默认要求恰好连到一个实现。如果允许连到一个或两个实现，可以在创建时指定范围。
+
 ```systemverilog
 out_port = new(
     "out_port",
@@ -215,40 +174,24 @@ out_port = new(
 );
 ```
 
-默认通常为 `min_size=1`、`max_size=1`。
-
-**PORT 与 EXPORT 不能成为完整链路终点**
-PORT/EXPORT 只负责调用或转发，不实现实际 put。
-
-```text
-PORT -> EXPORT -> ???   ← 断在这里不行
-```
-
-PORT 只负责**发起调用**、EXPORT 只负责**转发**，它们都**不实现实际方法**（put 的代码不在这里）。链路的**终点必须是 IMP（或 FIFO）**：
-
-```
-PORT -> EXPORT -> IMP   ✅ 完整
-PORT -> EXPORT          ❌ 断了，没人实现 put
-```
+`min_size` 和 `max_size` 规定的是最终能解析到多少个接口实现。把普通 put 端口的最大连接数改成 2，也不会让一次 `put` 自动广播两份。若需要广播，可以使用 4.3.1 节的 analysis 端口。
 
 ---
 
-### 4.2.2 UVM 中的 IMP
+### 4.2.2 UVM中的IMP
+
 IMP 是 implementation port，是 TLM 调用链的最终实现端。
 
-控制优先级：
-```text
-PORT（发起） > EXPORT（转发） > IMP（实现）
-```
+从发起调用的 PORT 出发，中途可以经过几层转接。在这个例子里，沿着连接一直走到 IMP，就能找到执行 `put` 的组件。
 
-连接链必须最终到达 IMP：
 ```text
-PORT -> IMP                    ✅ 直连
-PORT -> EXPORT -> IMP          ✅ 中间透传
-PORT -> PORT -> EXPORT -> IMP  ✅ 多层转发
+PORT -> IMP                    直连
+PORT -> EXPORT -> IMP          中间透传
+PORT -> PORT -> EXPORT -> IMP  多层转发
 ```
 
 **常用 IMP**
+
 ```systemverilog
 // 第二个参数 IMP 是最终实现 put/get 等方法的 component 类型。
 uvm_blocking_put_imp       #(T, IMP);
@@ -264,26 +207,31 @@ uvm_analysis_imp           #(T, IMP);
 IMP 参数中的 `IMP` 是实现接口方法的 component 类型。
 
 **blocking put 的调用链**
+
 ```text
 A.port.put(tr)          // A 发起
  -> B.export.put(tr)    // 转发
  -> B.imp.put(tr)       // 到 IMP
- -> B.put(tr)           // 真正执行的是 B 的 put 方法！
+ -> B.put(tr)           // 调用 B 的 put 方法
 ```
 
 IMP 将调用交给组件 B 的 `put()`，具体处理逻辑写在 B 中。
 
 **接收 component**
+
 ```systemverilog
 class consumer extends uvm_component;
-    uvm_blocking_put_imp #(packet, consumer) in_imp;  // [1] 声明 IMP，指明实现者是 consumer
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    uvm_blocking_put_imp #(packet, consumer) in_imp;  // 声明 IMP，指明实现者是 consumer
 
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
-        in_imp = new("in_imp", this);                  // [2] new 创建
+        in_imp = new("in_imp", this);                  // new 创建
     endfunction
 
-    task put(packet tr);                               // [3] 实现 put！方法名要和端口操作一致
+    task put(packet tr);
         `uvm_info("CONS", "received packet", UVM_LOW)
         tr.print();
     endtask
@@ -294,7 +242,8 @@ endclass
 
 ---
 
-### 4.2.3 PORT 与 IMP 的连接
+### 4.2.3 PORT与IMP的连接
+
 这是最直接的 TLM 连接。
 
 ```systemverilog
@@ -307,37 +256,23 @@ function void my_env::connect_phase(uvm_phase phase);
 endfunction
 ```
 
-producer：
+让 producer 连发十个包，每次单独创建一个对象。这里由发送方在最后一次 `put` 返回后撤销 objection，第 5 章再看它如何影响仿真结束时间。
+
 ```systemverilog
 task producer::main_phase(uvm_phase phase);
     packet tr;
 
+    phase.raise_objection(this);
     repeat (10) begin
         tr = packet::type_id::create("tr");
-        assert(tr.randomize());
+        if (!tr.randomize()) `uvm_fatal("SRC", "packet randomization failed")
         out_port.put(tr);         // 阻塞：没收到 consumer.put 返回就不继续
     end
+    phase.drop_objection(this);
 endtask
 ```
 
-**IMP 必须实现的方法**
-
-| 端口族 | component 需要实现 |
-|--------|--------------------|
-| blocking_put | put |
-| nonblocking_put | try_put、can_put |
-| put | put、try_put、can_put |
-| blocking_get | get |
-| nonblocking_get | try_get、can_get |
-| get | get、try_get、can_get |
-| blocking_peek | peek |
-| nonblocking_peek | try_peek、can_peek |
-| get_peek | get/try_get/can_get + peek/try_peek/can_peek |
-| blocking_transport | transport |
-| nonblocking_transport | nb_transport |
-| transport | transport、nb_transport |
-
-blocking 调用可以落到 task；nonblocking 操作必须由 function 实现，不能消耗仿真时间。
+`out_port.put(tr)` 要等接收组件的 `put` 任务返回。接收端可以等待空间，也可以立即入队返回。blocking 表示调用允许等待，实际花几拍取决于方法实现。
 
 **完整的层次化 put 链路**
 
@@ -350,161 +285,152 @@ blocking 调用可以落到 task；nonblocking 操作必须由 function 实现�
 | 接收端 agent | `sink_agent` | 通过 EXPORT 转发调用 |
 | 实现端 | `packet_sink` | 实现 `put()` 并将数据存入队列 |
 
-**最底层发起者**（只管发，8 个包）：
+发送方改用 `packet_source`。它生成八个包，仍然只对自己的 `tx_port` 调用 `put`。
 
 ```systemverilog
 class packet_source extends uvm_component;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     uvm_blocking_put_port #(packet) tx_port;
 
     `uvm_component_utils(packet_source)
 
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
-        tx_port = new("tx_port", this);        // [1] 端口也要 new
+        tx_port = new("tx_port", this);        // 端口也要 new
     endfunction
 
     task main_phase(uvm_phase phase);
         packet tr;
+        phase.raise_objection(this);
         repeat (8) begin
             tr = packet::type_id::create("tr");
-            assert(tr.randomize());
-            tx_port.put(tr);                   // [2] 发起调用，沿链传播
+            if (!tr.randomize()) `uvm_fatal("SRC", "packet randomization failed")
+            tx_port.put(tr);                   // 发起调用，沿链传播
         end
+        phase.drop_objection(this);
     endtask
 endclass
 ```
 
-**父层透传 PORT**（agent 不干活，只把内部端口"递出去"）：
+**把内部端口引到发送 agent**
 
 ```systemverilog
 class source_agent extends uvm_agent;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     packet_source src;
-    uvm_blocking_put_port #(packet) tx_port;   // [1] agent 自己也开一个 PORT
-
+    uvm_blocking_put_port #(packet) tx_port;   // agent 自己也开一个 PORT
+    `uvm_component_utils(source_agent)
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        src = packet_source::type_id::create("src", this);
+        tx_port = new("tx_port", this);
+    endfunction
     function void connect_phase(uvm_phase phase);
         super.connect_phase(phase);
-        src.tx_port.connect(this.tx_port);     // [2] 内部 PORT → 自己 PORT，透传
+        src.tx_port.connect(this.tx_port);     // 内部 PORT → 自己 PORT，透传
     endfunction
 endclass
 ```
 
-**接收方**（EXPORT 接进内部，IMP 落地）：
+**接收 agent 把调用转给内部组件**
 
 ```systemverilog
 class packet_sink extends uvm_component;
-    uvm_blocking_put_imp #(packet, packet_sink) rx_imp;   // [1] IMP：实现者是 packet_sink
-
-    task put(packet tr);                                  // [2] 真正干活的 put
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    uvm_blocking_put_imp #(packet, packet_sink) rx_imp;   // IMP：实现者是 packet_sink
+    packet received[$];
+    `uvm_component_utils(packet_sink)
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        rx_imp = new("rx_imp", this);
+    endfunction
+    task put(packet tr);
         packet copy_tr;
-        $cast(copy_tr, tr.clone());                       // [3] 存副本，防止外部再改
+        if (!$cast(copy_tr, tr.clone())) `uvm_fatal("SINK", "clone failed")
         received.push_back(copy_tr);
     endtask
 endclass
 
 class sink_agent extends uvm_agent;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     packet_sink sink;
-    uvm_blocking_put_export #(packet) rx_export;          // [1] EXPORT：转发用
-
+    uvm_blocking_put_export #(packet) rx_export;          // EXPORT：转发用
+    `uvm_component_utils(sink_agent)
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        sink = packet_sink::type_id::create("sink", this);
+        rx_export = new("rx_export", this);
+    endfunction
     function void connect_phase(uvm_phase phase);
         super.connect_phase(phase);
-        rx_export.connect(sink.rx_imp);                   // [2] EXPORT → 内部 IMP
+        rx_export.connect(sink.rx_imp);                   // EXPORT → 内部 IMP
     endfunction
 endclass
 ```
 
-**连接两个 agent**
+两个 agent 都已把端口引到外面。环境只需连接这两个端口，内部的 `src` 和 `sink` 各自留在原来的 agent 里。
 
 ```systemverilog
-src_agt.tx_port.connect(sink_agt.rx_export);   // 外部 PORT → 外部 EXPORT，中间一接完成
+class packet_env extends uvm_env;
+    `uvm_component_utils(packet_env)
+    source_agent src_agt;
+    sink_agent   sink_agt;
+
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        src_agt  = source_agent::type_id::create("src_agt", this);
+        sink_agt = sink_agent::type_id::create("sink_agt", this);
+    endfunction
+
+    function void connect_phase(uvm_phase phase);
+        super.connect_phase(phase);
+        src_agt.tx_port.connect(sink_agt.rx_export);
+    endfunction
+endclass
 ```
 
 **`put()` 的调用路径**
 
 ```text
 src.tx_port → src_agt.tx_port → sink_agt.rx_export → sink.rx_imp → sink.put(tr)
-    发起             透传               转发             到 IMP        真正干活
 ```
 
-调试时可以从 `sink.put(tr)` 向上逐层检查。每一级端口的操作和事务类型都要匹配。
+仿真结束时，`sink_agt.sink.received` 里应有八个对象。`sink` 每次都调用 `clone()`，因此收到的是独立副本。`packet` 中的字段宏让复制操作也包含 `data`。
 
 ---
 
-### 4.2.4 EXPORT 与 IMP 的连接（非重点：4.2.4~4.2.6）
+### 4.2.4 EXPORT与IMP的连接
 
-EXPORT 也可直接连接到低优先级 IMP：
-```systemverilog
-function void bridge::connect_phase(uvm_phase phase);
-    super.connect_phase(phase);
-    in_export.connect(local_imp);
-endfunction
-```
+例子里的 `rx_export.connect(sink.rx_imp)` 把 agent 对外提供的 put 接口交给内部的 sink 实现。外面只需要连接 `rx_export`，内部换一个 sink 也不会改变环境的接线方式。
 
-EXPORT 可作为局部链路的起点，也常作为父层暴露子组件接口的中间端口。
+### 4.2.5 PORT与PORT的连接
+
+发送侧的 `src.tx_port.connect(this.tx_port)` 由子组件的 PORT 接到父组件的 PORT。沿着 `put` 的调用方向看，请求先从发送者出来，再经过它所在的 agent。
+
+### 4.2.6 EXPORT与EXPORT的连接
+
+如果接收端在 agent 与 sink 之间还有一层子环境，外面的 EXPORT 可以继续连接里面的 EXPORT，最终由 IMP 提供方法。
 
 ```text
-外部 PORT -> bridge.EXPORT -> bridge/local IMP
+子 PORT → 父 PORT → 对端父 EXPORT → 对端子 EXPORT → IMP
 ```
 
-匹配规则与 PORT-IMP 相同：blocking_put_export 最终仍要求实现 `put`。
+读这条链时，可以想象自己在找最终执行的那一行 `received.push_back(copy_tr)`。接线中间每多一层，数据包都不需要跟着复制一次。
 
----
+### 4.2.7 blocking_get端口的使用
 
-### 4.2.5 PORT 与 PORT 的连接
-PORT-PORT 用于把子组件的发起端口向父层透传。
-
-```text
-child.C_port -> parent.A_port -> target.IMP
-```
-
-父 component 内：
-```systemverilog
-function void parent_comp::connect_phase(uvm_phase phase);
-    super.connect_phase(phase);
-
-    child.C_port.connect(this.A_port); // 子 PORT 向父 PORT 连接
-endfunction
-```
-
-外层 env：
-```systemverilog
-A_inst.A_port.connect(B_inst.B_imp);
-```
-
-PORT-PORT 可以跨多层，但最终仍需到达匹配 IMP。
-
----
-
-### 4.2.6 EXPORT 与 EXPORT 的连接
-EXPORT-EXPORT 用于把父层的被调用接口向内部子组件透传。
-
-```text
-source.PORT -> parent.C_export -> child.B_export -> child.IMP
-```
-
-```systemverilog
-function void parent_comp::connect_phase(uvm_phase phase);
-    super.connect_phase(phase);
-    this.C_export.connect(child.B_export);
-endfunction
-```
-
-外层：
-```systemverilog
-source.out_port.connect(parent.C_export);
-```
-
-**层次连接方向速记**
-
-| 同类型连接 | 典型方向 |
-|------------|----------|
-| PORT -> PORT | child PORT 连接 parent PORT |
-| EXPORT -> EXPORT | parent EXPORT 连接 child EXPORT |
-
-不要只看图形上下位置，最终以“谁调用 connect、谁是被调用接口”判断。
-
----
-
-### 4.2.7 blocking_get 端口的使用（非重点：4.2.7~4.2.9）
 get 中，调用者主动索取数据，因此调用者使用 PORT。
 
 ```text
@@ -513,8 +439,12 @@ get 中，调用者主动索取数据，因此调用者使用 PORT。
 ```
 
 **数据提供者**
+
 ```systemverilog
 class producer extends uvm_component;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     uvm_blocking_get_imp #(packet, producer) get_imp;
     packet queue[$];
 
@@ -533,8 +463,12 @@ endclass
 ```
 
 **数据使用者**
+
 ```systemverilog
 class consumer extends uvm_component;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     uvm_blocking_get_port #(packet) get_port;
 
     task main_phase(uvm_phase phase);
@@ -548,88 +482,56 @@ endclass
 ```
 
 **连接**
+
 ```systemverilog
 cons.get_port.connect(prod.get_imp);
 ```
 
-get 的 PORT 在数据接收方，进一步证明 PORT/EXPORT 描述控制流，而不是数据流。
+用 `get` 时，接收数据的一方持有 PORT 并发起调用，报文沿相反方向返回。
 
 ---
 
-### 4.2.8 blocking_transport 端口的使用
-transport 一次调用同时传入 request 和返回 response。
+### 4.2.9 nonblocking端口的使用
 
-**发起者**
-```systemverilog
-uvm_blocking_transport_port #(packet, packet_rsp) trans_port;
-
-task requester::main_phase(uvm_phase phase);
-    packet req;
-    packet_rsp rsp;
-
-    req = packet::type_id::create("req");
-    assert(req.randomize());
-
-    trans_port.transport(req, rsp); // 阻塞等待响应生成
-    rsp.print();
-endtask
-```
-
-**目标 component**
-```systemverilog
-uvm_blocking_transport_imp #(packet, packet_rsp, responder) trans_imp;
-
-task responder::transport(
-    packet req,
-    output packet_rsp rsp
-);
-    `uvm_info("RSP", "received request", UVM_LOW)
-
-    rsp = packet_rsp::type_id::create("rsp");
-    rsp.status = check_request(req); // 根据 request 形成 response
-endtask
-```
-
-**连接**
-```systemverilog
-req_inst.trans_port.connect(rsp_inst.trans_imp);
-```
-
-transport 适合严格的一问一答；持续流水、乱序响应常需要更解耦的结构。
-
----
-
-### 4.2.9 nonblocking 端口的使用
 nonblocking 操作必须立即返回，因此接口是 function。
 
 **try_put 与 can_put**
+
 ```systemverilog
 class producer extends uvm_component;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     uvm_nonblocking_put_port #(packet) put_port;
-
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        put_port = new("put_port", this);
+    endfunction
     task main_phase(uvm_phase phase);
         packet tr;
 
         repeat (10) begin
             tr = packet::type_id::create("tr");
-            assert(tr.randomize());
-
-            while (!put_port.can_put())
-                #10;             // 调用者自行决定重试策略
-
-            if (!put_port.try_put(tr))
-                `uvm_warning("PUT", "try_put failed after can_put")
+            if (!tr.randomize()) `uvm_fatal("SRC", "randomization failed")
+            while (!put_port.try_put(tr)) #10;
         end
     endtask
 endclass
 ```
 
 **IMP 实现**
+
 ```systemverilog
 class consumer extends uvm_component;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     uvm_nonblocking_put_imp #(packet, consumer) put_imp;
     packet queue[$];
-
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        put_imp = new("put_imp", this);
+    endfunction
     function bit can_put();
         return queue.size() < 4;  // 当前是否还有缓存空间
     endfunction
@@ -644,11 +546,7 @@ class consumer extends uvm_component;
 endclass
 ```
 
-也可直接循环尝试：
-```systemverilog
-while (!put_port.try_put(tr))
-    #10;
-```
+这里的队列最多存四笔，实际使用还要有消费进程取走队首。`can_put` 只能查看当前是否有空位，并不会预留这个位置。两个发送者同时尝试时，仍应以 `try_put` 的返回值为准。
 
 **blocking 与 nonblocking**
 
@@ -660,9 +558,14 @@ while (!put_port.try_put(tr))
 | 重试策略 | 接收方/通道内部 | 调用方负责 |
 
 **nonblocking get 模板**
-get 发起者主动请求数据，但调用必须立即返回：
+
+如果接收方这拍还有别的事要做，可以用 `try_get`。成功就处理这笔数据，失败就先处理别的事，到下一个时钟再试。
+
 ```systemverilog
 class requester extends uvm_component;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     uvm_nonblocking_get_port #(packet) get_port;
 
     task main_phase(uvm_phase phase);
@@ -680,7 +583,9 @@ class requester extends uvm_component;
     endtask
 endclass
 ```
-提供者必须实现：
+
+对应的提供端要能回答“现在有数据吗”，也要能在取出数据时报告成功或失败。
+
 ```systemverilog
 function bit can_get();
     return queue.size() != 0;
@@ -696,6 +601,7 @@ endfunction
 ```
 
 **get 与 peek 的实现对照**
+
 ```systemverilog
 task get(output packet tr);
     wait (queue.size() != 0);
@@ -707,7 +613,8 @@ task peek(output packet tr);
     tr = queue[0];                // 只查看，队头仍留在队列中
 endtask
 ```
-peek 返回对象句柄；若调用者会修改对象，应先 clone，避免间接改变 FIFO 中的数据。
+
+`peek` 留下了队首元素。若这个元素是类对象，返回的是指向它的句柄，修改字段也会改到队列里的对象。想在副本上做修改时，先调用 `clone()`。
 
 **连接合法性速查**
 
@@ -717,162 +624,94 @@ peek 返回对象句柄；若调用者会修改对象，应先 clone，避免间
 | EXPORT | EXPORT、IMP | 否 |
 | IMP | 不向下发起连接 | 是 |
 
-连接失败时依次检查：
-
-1. 操作族是否一致：put/get/peek/transport。
-2. blocking 属性是否一致。
-3. transaction 参数类型是否一致。
-4. connect 方向是否由高控制优先级端发起。
-5. 整条链是否最终落到 IMP。
-6. PORT 的 min_size/max_size 是否满足。
+例如，`uvm_blocking_get_port` 需要接收方提供 `get`。能同时提供 `get` 和 `try_get` 的接口也能满足它，只提供 `try_get` 的接口就不行。连接报错时，再核对两端的事务类型、`connect` 的方向，以及端口最终能找到几个实现。
 
 ---
 
-## 4.3 UVM 中的通信方式
-### 4.3.1 UVM 中的 analysis 端口
-analysis_port 用于**发布/订阅式广播**：发布者（monitor）把数据"扔出去"，**所有连着的订阅者都能收到**，发布者不管谁收、收几个。
+## 4.3 UVM中的通信方式
 
-特点：
+### 4.3.1 UVM中的analysis端口
 
-| 特点 | 含义 |
-|------|------|
-| 一对多 | 一个 analysis_port 可以连多个订阅者 |
-| 只有 write 操作 | 没有 put/get/try，就一个 write() |
-| write 是 function | 不能阻塞、不能耗时（立即返回） |
-| 不等待响应 | 发布者 write 完就走，不等订阅者处理完 |
-| 一次广播多方收 | monitor 采到的数据同时给 scoreboard、coverage collector |
+同一个 monitor 采到一帧，scoreboard 要检查数据，覆盖率收集器也要统计长度。将两个订阅者都连到一个 analysis port，monitor 每收到一帧只调用一次 `ap.write(tr)`。
 
-为什么 write 必须是 function：因为广播是"发完不管"——如果 write 能阻塞，发布者就得等所有订阅者处理完，一对多就变成"一对多排队"，失去广播意义。
+`write` 是函数，端口会同步调用各订阅者的 `write`，它们都返回后，monitor 才往下执行。整个调用不推进仿真时间。如果有个订阅者想等几拍再处理，就把报文暂存下来，交给另外的任务。
 
-**发布者（monitor）——持有 analysis_port，调 write：**
 ```systemverilog
-class my_monitor extends uvm_monitor;
-    uvm_analysis_port #(packet) ap;      // [1] 发布者：analysis_port
-
-    task main_phase(uvm_phase phase);
-        forever begin
-            tr = collect_packet();
-            ap.write(tr);                // [2] 广播，不等待
-        end
-    endtask
-endclass
+// 在 monitor 的 build_phase 中创建 ap，采集任务每收完一包就发布一次。
+task my_monitor::main_phase(uvm_phase phase);
+    packet tr;
+    forever begin
+        tr = packet::type_id::create("tr");
+        collect_one_pkt(tr);
+        ap.write(tr);
+    end
+endtask
 ```
 
-**订阅者（coverage_collector）——持有 analysis_imp，实现 write：**
+**用 analysis_imp 接收并采样报文**
+
 ```systemverilog
 class coverage_collector extends uvm_component;
-    uvm_analysis_imp #(packet, coverage_collector) imp;  // [1] 订阅者：analysis_imp
-
-    function void write(packet tr);      // [2] 实现 write（注意是 function！）
-        sample_packet(tr);
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    uvm_analysis_imp #(packet, coverage_collector) imp;
+    int unsigned packets_seen;
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        imp = new("imp", this);
+    endfunction
+    function void write(packet tr);
+        packets_seen++;
     endfunction
 endclass
 ```
-
-**注意**：订阅者的 write 也必须是 **function**（因为要匹配发布者的非阻塞语义）。
 
 **一对多连接**
 
 ```systemverilog
-mon.ap.connect(scb.input_imp);   // [1] 连 scoreboard
-mon.ap.connect(cov.imp);         // [2] 同一个 ap 再连 coverage —— 一对多！
+mon.ap.connect(scb.input_imp);   // 连 scoreboard
+mon.ap.connect(cov.imp);         // 第二个订阅者负责收集覆盖率
 ```
 
-一个 monitor 的数据同时进 scoreboard（比对）和 coverage（采样）——**这就是验证平台里 analysis 存在的最大理由**。
+`uvm_analysis_port` 可以没有订阅者。若发包日志正常、接收数一直是零，可以在连接解析后查 `mon.ap.size()`，看它实际连到了几个实现。
 
-**注意**：analysis 链的终点也必须是 **analysis_imp / subscriber / FIFO**（不能断在 PORT/EXPORT 上，和 4.2 的规则一致）。
+**订阅者拿到的是同一个句柄。** 假如先执行的 scoreboard 把 `tr.data` 清成 0，下一位订阅者就可能看到被改过的数据。因此把收到的对象当作只读数据。要修改时先复制，发布者也别把已经发出的对象拿回来填下一包。
 
-**句柄共享风险**
-analysis 传的是对象句柄（不是副本）——多个订阅者收到的是同一个对象：
+### 4.3.2 一个component内有多个IMP
+
+计分板同时接收模型给出的期望值（expected）和输出 monitor 采到的实际值（actual）。两边发来的对象都是 `packet`，怎么知道某次 `write` 应该把包存到哪一边？
+
+若两个端口都使用普通的 `uvm_analysis_imp`，它们都会调用同一个 `write`。模型和 monitor 传过来的又都是 packet，单看参数无法区分来源。教材用带后缀的宏生成两个 IMP 类型，让一个调用 `write_expected`，另一个调用 `write_actual`。
+
+下面的写法假设期望包先到、实际包按同样的顺序返回。两个宏在类外声明一次即可。
 
 ```systemverilog
-scb 收到 tr 后改了 tr.data = 0;   // [1] 改了共享对象
-cov 再收时看到的 data 已经变了！  // [2] 被坑了
-```
-
-建议：
-
-- **monitor 发布后不要再修改对象**。
-- 订阅者**需要修改就先 clone/copy**。
-- 订阅者**默认把收到的 transaction 当只读**。
-
----
-
-### 4.3.2 一个 component 内有多个 IMP
-scoreboard 要收两路：
-
-- model 发来的 **expected**（期望值）
-- monitor 发来的 **actual**（实际值）
-
-如果直接用两个 `uvm_analysis_imp`，**两个 IMP 都要求实现叫 `write` 的方法**——同一个类里不能有两个同名 `write`，无法区分数据来自哪一路（问题所在）。
-
-**声明不同 IMP 后缀**
-```systemverilog
-`uvm_analysis_imp_decl(_expected)   // [1] 宏：生成 uvm_analysis_imp_expected 类型
-`uvm_analysis_imp_decl(_actual)     // [2] 宏：生成 uvm_analysis_imp_actual 类型
-```
-
-这两个宏**自动生成两个新端口类型**，分别要求实现**带后缀的方法**：
-
-```systemverilog
-class my_scoreboard extends uvm_scoreboard;
-    uvm_analysis_imp_expected #(packet, my_scoreboard) exp_imp;   // [3] 期望输入口
-    uvm_analysis_imp_actual   #(packet, my_scoreboard) act_imp;   // [4] 实际输入口
-
-    function void write_expected(packet tr);   // [5] expected 来了 → 这个函数
-        expected_q.push_back(tr);
-    endfunction
-
-    function void write_actual(packet tr);     // [6] actual 来了 → 这个函数
-        // 取出期望、比对
-    endfunction
-endclass
-```
-
-宏后缀与方法后缀必须一致：
-
-```text
-_expected -> write_expected
-_actual   -> write_actual
-```
-
-**双 analysis IMP 的完整连接**
-
-scoreboard 收两路数据：model 发**期望值**（expected），monitor 发**实际值**（actual）。两个数据源各发各的：
-
-```systemverilog
-class my_model extends uvm_component;
-    uvm_analysis_port #(packet) exp_ap;   // [1] model 的发布口：发期望
-    // 计算完成后 exp_ap.write(expected)
-endclass
-
-class my_monitor extends uvm_monitor;
-    uvm_analysis_port #(packet) act_ap;   // [2] monitor 的发布口：发实际
-    // 采集完成后 act_ap.write(actual)
-endclass
-```
-
-scoreboard 用两个带后缀的 IMP 接收事务。期望值先入队，收到实际值时取出队首进行比较。
-
-```systemverilog
-`uvm_analysis_imp_decl(_expected)     // [1] 宏：生成"期望输入口"类型
-`uvm_analysis_imp_decl(_actual)       // [2] 宏：生成"实际输入口"类型
+`uvm_analysis_imp_decl(_expected)     // 宏：生成"期望输入口"类型
+`uvm_analysis_imp_decl(_actual)       // 宏：生成"实际输入口"类型
 
 class my_scoreboard extends uvm_scoreboard;
-    uvm_analysis_imp_expected #(packet, my_scoreboard) exp_imp;   // [3] 期望输入口
-    uvm_analysis_imp_actual   #(packet, my_scoreboard) act_imp;   // [4] 实际输入口
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    uvm_analysis_imp_expected #(packet, my_scoreboard) exp_imp;   // 期望输入口
+    uvm_analysis_imp_actual   #(packet, my_scoreboard) act_imp;   // 实际输入口
     packet expected_q[$];
-
-    function void write_expected(packet tr);   // [5] 期望来了：入队（先复制防被改）
+    function void build_phase(uvm_phase phase);
+        super.build_phase(phase);
+        exp_imp = new("exp_imp", this);
+        act_imp = new("act_imp", this);
+    endfunction
+    function void write_expected(packet tr);   // 期望来了：入队（先复制防被改）
         packet copy_tr;
-        $cast(copy_tr, tr.clone());
+        if (!$cast(copy_tr, tr.clone())) `uvm_fatal("SCB", "clone failed")
         expected_q.push_back(copy_tr);
     endfunction
 
-    function void write_actual(packet tr);     // [6] 实际来了：取队头期望来比
+    function void write_actual(packet tr);     // 实际来了：取队头期望来比
         packet expected;
         if (expected_q.size() == 0) begin
-            `uvm_error("SCB", "unexpected actual packet")   // [7] 实际先到 = 有异常
+            `uvm_error("SCB", "unexpected actual packet")   // 实际先到 = 有异常
             return;
         end
         expected = expected_q.pop_front();
@@ -882,23 +721,18 @@ class my_scoreboard extends uvm_scoreboard;
 endclass
 ```
 
-env 把两路接进来：
+在 env 中，把模型和 monitor 分别接到对应的 IMP。
 
 ```systemverilog
-mdl.exp_ap.connect(scb.exp_imp);   // [1] 期望路
-o_agt.ap.connect(scb.act_imp);     // [2] 实际路
+mdl.ap.connect(scb.exp_imp);
+o_agt.ap.connect(scb.act_imp);     // 实际路
 ```
 
-**两个注意点**：
+若模型需要花时间，实际包可能先到。此时看到空队列就报错会误判，`write_actual` 里又不能等待。可以先把它保存下来，等两边都有数据再比较。
 
-1. **write_xxx 必须轻量**：write 是 function 不能阻塞——不能在 write_actual 里"等期望入队"，只能"没有就报错返回"（就是上面 [7] 的处理）。
-2. **入队前 clone**：analysis 传句柄，期望入队前复制，防止后面被外部修改污染队列。
+### 4.3.3 使用FIFO通信
 
----
-
-### 4.3.3 使用 FIFO 通信
-
-**FIFO = 中间仓库**：把 monitor 的"广播"（analysis，发完不管）转换成 scoreboard 的"拉取"（get，主动要）——发送者只管往里存，接收者按自己节奏取。
+两路各有一个 FIFO，就不必约定谁先到。monitor 通过 `analysis_export` 写入，scoreboard 从另一端的 `blocking_get_export` 取出。
 
 ```text
 monitor.analysis_port
@@ -910,9 +744,9 @@ FIFO.analysis_export -> FIFO buffer -> FIFO.blocking_get_export
                                 scoreboard.blocking_get_port
 ```
 
-**搭建：env 建 FIFO，scoreboard 建 get port**
+**在 env 中创建 FIFO，在 scoreboard 中创建 get 端口**
 
-env 里建两个"仓库"（期望一个、实际一个）：
+在 env 中给期望包和实际包各创建一个 FIFO。
 
 ```systemverilog
 uvm_tlm_analysis_fifo #(packet) exp_fifo;
@@ -920,93 +754,48 @@ uvm_tlm_analysis_fifo #(packet) act_fifo;
 // build_phase 里 new("exp_fifo", this) / new("act_fifo", this)
 ```
 
-scoreboard 声明两个"取货口"：
+scoreboard 中的两个获取端口也要在使用前分别创建。
 
 ```systemverilog
 uvm_blocking_get_port #(packet) exp_port;
 uvm_blocking_get_port #(packet) act_port;
 ```
 
-**连接：一边存、一边取**
+**连接写端和读端**
 
 ```systemverilog
-mdl.ap.connect(exp_fifo.analysis_export);           // [1] model 的广播 → 存进仓库
-scb.exp_port.connect(exp_fifo.blocking_get_export); // [2] scoreboard 从仓库取
+mdl.ap.connect(exp_fifo.analysis_export);           // 模型写入期望包
+scb.exp_port.connect(exp_fifo.blocking_get_export); // 计分板取出期望包
 
 o_agt.ap.connect(act_fifo.analysis_export);
 scb.act_port.connect(act_fifo.blocking_get_export);
 ```
 
-**用法：scoreboard 按自己节奏取（简单版）**
+**按到达顺序逐包比对**
 
 ```systemverilog
 forever begin
-    exp_port.get(expected);   // [1] 等仓库里有期望
-    act_port.get(actual);     // [2] 等仓库里有实际
+    exp_port.get(expected);
+    act_port.get(actual);
     if (!actual.compare(expected))
-        `uvm_error("SCB", "compare failed")   // [3] 比较
+        `uvm_error("SCB", "compare failed")   // 比较
 end
 ```
 
-**FIFO 的好处**：发送者（model/monitor）和接收者（scoreboard）**节奏解耦**——发方推完就走，收方有空才取；scoreboard 还能用 blocking get 主动等。
+例如，实际包 A 在第 8 拍到，期望包 A 在第 12 拍到。第 8 拍时，比较线程还停在 `exp_port.get`，实际包已经存入 `act_fifo`。第 12 拍，线程取得期望包，紧接着就能取走实际包并比较。交换两路到达顺序，结果相同。
 
-**更稳的双 FIFO scoreboard（先收齐再比）**
+顺序比较要求两端按相同顺序出包。若返回允许乱序，可以按事务 ID 分别排队，再在同一个 ID 内按序比较。测试结束前还要核对输入数、实际返回数和已比较数，因为线程可能已经取走一边的数据，停在第二个 `get`，这时两个 FIFO 看起来都是空的。
 
-上面简单版**边收边比**，如果 expected 和 actual 到达节奏差很多会卡。稳健版改成 **三个并行进程：各收各的、专门比较**：
+### 4.3.4 FIFO上的端口及调试
 
-```systemverilog
-task main_phase(uvm_phase phase);
-    fork
-        collect_expected();   // [1] 专收期望，存队列
-        collect_actual();     // [2] 专收实际，存队列
-        compare_queues();     // [3] 两边都有货才取出来比
-    join
-endtask
-
-// collect_expected：exp_port.get(tr) → expected_q.push_back(tr)
-// collect_actual：  act_port.get(tr) → actual_q.push_back(tr)
-
-task compare_queues();
-    forever begin
-        wait (expected_q.size() != 0);   // [4] 等期望有货
-        wait (actual_q.size()   != 0);   // [5] 等实际有货
-        expected = expected_q.pop_front();
-        actual   = actual_q.pop_front();
-        if (!actual.compare(expected))
-            `uvm_error("SCB", "mismatch")
-    end
-endtask
-```
-
-**分工**：两个"收货员"各收各的存队列，一个"比对员"两边都有货才取一对来比——**谁快谁先存着，互不阻塞**。
-
-**仿真结束检查残留（check_phase）**
-
-```systemverilog
-function void my_scoreboard::check_phase(uvm_phase phase);
-    if (expected_q.size() != 0)
-        `uvm_error("SCB", "%0d expected packets remain", expected_q.size())
-    if (actual_q.size() != 0)
-        `uvm_error("SCB", "%0d actual packets remain", actual_q.size())
-endfunction
-```
-
-**为什么查残留**：仿真结束队列里还有没比完的数据 = **DUT 少输出或多输出**（漏了尾巴或多了货）——这是"最后一包没比较"那类 bug 的检查点。
-
-**乱序输出的提醒**
-
-**如果 DUT 支持乱序输出，不能按队头一比一**——expected 和 actual 到达顺序可能不同，简单 `pop_front` 会误报 mismatch。**应按 transaction 的 ID/tag/地址建关联数组匹配**。
-
-### 4.3.4 FIFO 上的端口及调试
-
-**FIFO 是个"多面手"**：既能当仓库（analysis 写入、get 取出），还自带广播口和调试函数。
+比较器一直等在 `get` 时，先查 FIFO 是否真的收到过包。
 
 **两种 FIFO**
 
 | FIFO 类型 | 能力 |
 |-----------|------|
 | `uvm_tlm_fifo` | put/get/peek 等基础接口 |
-| `uvm_tlm_analysis_fifo` | 在基础上**增加 analysis_export + write**（能被 monitor 广播写入）——验证平台用这个 |
+| `uvm_tlm_analysis_fifo` | 增加 `analysis_export`，可直接接收广播，容量不设上限 |
 
 **get 与 peek 的区别**
 
@@ -1015,18 +804,16 @@ endfunction
 | get | 是 | **是** |
 | peek | 是 | **否**（只看不取） |
 
-`peek()` 读取队首但保留该元素，`get()` 读取并移除队首。
-
 **FIFO 自带的两个广播口（put_ap / get_ap）**
 
 ```text
-put → 存入 FIFO 缓冲区 + put_ap.write(tr)   // [1] 存进去时广播一份
-get → 从 FIFO 弹出     + get_ap.write(tr)   // [2] 取出来时广播一份
+put → 存入 FIFO 缓冲区 + put_ap.write(tr)   // 存进去时广播一份
+get → 从 FIFO 弹出     + get_ap.write(tr)   // 取出来时广播一份
 ```
 
-**用途**：流量监控、覆盖率收集——不用改 FIFO 内部，监听这两个口就能统计"存了多少、取了多少"。
+`put_ap` 可以帮助确认哪些包进入了 FIFO。统计实际移除的数量时，直接在成功的 `get` 处计数，查看队首的 `peek` 不应算作消费。
 
-**FIFO 调试函数（查表）**
+**FIFO 的状态与操作**
 
 | 函数 | 作用 |
 |------|------|
@@ -1039,10 +826,11 @@ get → 从 FIFO 弹出     + get_ap.write(tr)   // [2] 取出来时广播一份
 **FIFO 容量**
 
 ```systemverilog
-fifo = new("fifo", this, 16);   // [1] 最多缓存 16 笔
+uvm_tlm_fifo #(packet) fifo;
+fifo = new("fifo", this, 16);   // 普通 TLM FIFO 的第三个参数是容量
 ```
 
-**容量为 0 = 不限制大小**。
+这里的 16 是容量上限，`used()` 才是当前存了多少笔。容量设成 0 表示不设上限。
 
 **复位时清空**
 
@@ -1054,7 +842,8 @@ endfunction
 ```
 
 复位时同时检查 FIFO、scoreboard 的待比对队列，以及 DUT 中尚未完成的事务。还在等待 `get()` 的进程也要和复位流程协调，避免把复位前后的数据配成一对。
-### 4.3.5 用 FIFO 还是用 IMP
+
+### 4.3.5 用FIFO还是用IMP
 
 订阅者能在 `write()` 中直接处理事务时，可以用 IMP。需要缓存事务、由接收方按自己的节奏处理时，可以用 FIFO。
 
@@ -1062,74 +851,10 @@ endfunction
 |------|----------|------|
 | 代码路径 | 短，write 立即进接收者 | 中间加缓存 |
 | 接收方式 | 被动回调（数据来就触发） | 主动 get（自己拉） |
-| 节奏解耦 | 弱（发一个处理一个） | 强（发存取拉互不阻塞） |
+| 等待 | write 内不能等待 | 读端可以等下一笔数据 |
 | 多输入 | 要多个 IMP 后缀 | 可用 FIFO/port 数组 |
 | 延迟 | 基本无缓冲 | 由队列解耦 |
 | 调试 | 连接直接 | 可看 used/empty/full |
 | 适合 | coverage、简单订阅 | scoreboard、速率不匹配 |
 
-**什么时候选 IMP**
-
-- 简单 analysis subscriber（比如覆盖率采集）；
-- write 里只做**轻量、不阻塞**的处理；
-- 输入数量少且固定。
-
-**什么时候选 FIFO**
-
-- scoreboard 要**主动同步**多路数据；
-- 接收处理可能**晚于**发送（速率不匹配）；
-- 多通道（用数组 + 循环构建）；
-- 需要缓存深度和 flush 调试能力。
-
-**多端口数组（多通道写法）**
-
-```systemverilog
-uvm_blocking_get_port #(packet) exp_port[16];   // [1] 16 个取货口
-uvm_tlm_analysis_fifo #(packet) exp_fifo[16];   // [2] 16 个仓库
-
-// build：foreach 循环创建，名字带索引
-foreach (exp_port[i]) begin
-    exp_port[i] = new($sformatf("exp_port_%0d", i), this);
-    exp_fifo[i] = new($sformatf("exp_fifo_%0d", i), this);
-end
-
-// 连接：每个通道 仓库←model、取货口←仓库
-foreach (exp_port[i]) begin
-    mdl.ap[i].connect(exp_fifo[i].analysis_export);
-    exp_port[i].connect(exp_fifo[i].blocking_get_export);
-end
-```
-
-**并发读取的坑——循环变量要 automatic**：
-
-```systemverilog
-foreach (exp_port[i]) begin
-    fork
-        automatic int channel = i;   // [3] 关键！否则所有进程共享同一个 i
-        forever begin
-            packet tr;
-            exp_port[channel].get(tr);
-            process_expected(channel, tr);
-        end
-    join_none
-end
-```
-
-`automatic int channel = i` 把 i 的**当前值复制一份**给每个进程——不加 automatic，fork 的进程运行时 i 已经循环到末尾，**全部通道串线**（这是经典 bug）。
-
-**TLM 故障定位表（排障查这个）**
-
-| 现象 | 常见原因 | 检查方法 |
-|------|----------|----------|
-| connection count 为 0 | 没 connect 或链路没到 IMP | 打印 topology 逐级查 |
-| No field named put/get/write | IMP 组件没实现对应方法 | 对照操作族补接口 |
-| 类型不兼容 | transaction 参数或 blocking 属性不一致 | 对照完整类型声明 |
-| write 后数据错乱 | 多订阅者共享句柄 | 发布后只读、入队前 clone |
-| blocking get 永久等待 | 上游没写 FIFO 或连错方向 | 看 FIFO.used 与 write 日志 |
-| FIFO 持续增长 | 消费太慢或没人 get | 监控 used/is_full |
-| 最后数据残留 | phase 提前结束或 drain 不足 | check_phase 查队列 |
-| 多通道串线 | 数组索引或 automatic 变量错 | 打印 channel 与 transaction ID |
-
-**推荐调试顺序**（按步骤走）：print_topology → 确认端口都 new → 从 PORT 沿链追到 IMP → 核对操作族 → 核对类型 → 终点打印日志 → FIFO 看 used/empty/full → check_phase 查残留。
-
-**设计评审自查**（6 问）：推送还是拉取？要不要缓存解耦？订阅者会改共享对象吗？FIFO 容量/复位 flush/残留有策略吗？多通道有 channel/ID 标识吗？所有阻塞调用都能解除阻塞吗？
+例如统计目的地址分布，收到一帧就能采样，连一个 IMP 即可。要把输入经过的模型结果和输出按包配对，先到的一路需要等另一路，两个 FIFO 更直观。

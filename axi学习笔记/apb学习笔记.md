@@ -1,59 +1,23 @@
-# AMBA APB 学习笔记：外设寄存器的两阶段访问
-
-一次 APB 寄存器访问依次经过 SETUP 和 ACCESS。支持 `PREADY` 的外设可以延长 ACCESS，让主设备等待读数据或写操作完成。
-
----
-
-## 0. 文档定位与版本说明
-
-本文主要依据 Arm《AMBA APB Protocol Specification》ARM IHI 0024E。该文档定义的是 APB5，并向下覆盖 APB2、APB3、APB4 的核心行为。
-
-在常见的 SoC 中，AXI-to-APB 桥作为 Master 发起访问，UART、GPIO 或定时器作为 Slave 响应。
-
-版本演进简记：
-
-```text
-APB2: 基础（PSEL/PENABLE，无 PREADY）
-APB3: + PREADY（等待状态）、PSLVERR（错误响应）
-APB4: + PSTRB（字节使能）+ PPROT（保护属性）
-APB5: + PWAKEUP（唤醒）、用户信号、RME 等扩展
-```
-
----
+# AMBA APB 学习笔记
 
 ## 1. APB 是什么
 
 APB 常用于访问 UART、GPIO、定时器等外设的控制与状态寄存器。
 
-常见系统结构：
-
 ```text
-CPU / DMA
-    |
-  AXI Interconnect
-    |
-AXI-to-APB Bridge        <- APB Master
-    |
-    +--------+---------+---------+
-    |        |         |         |
-  GPIO     UART      TIMER      SPI     <- APB Slave
+CPU → AXI 互连 → AXI-to-APB 桥 ──┬─ PSEL0 → UART
+                               ├─ PSEL1 → GPIO
+                               └─ PSEL2 → Timer
 ```
 
-图上关键点：
+一次只选中一个外设。桥接器作为请求方 Master（Requester），给出地址、方向和写数据。多个外设可以共用这些信号，各自通过片选线判断自己是否是这次访问的响应方 Slave（Completer）。
 
-- **CPU/DMA 走 AXI** 到 interconnect；
-- interconnect 地址译码后，把**发往低速外设的请求转给 bridge**；
-- **bridge 把 AXI 事务翻译成 APB 时序**（对外就是 APB Master / 主机）；
-- 外设（GPIO/UART/TIMER/SPI）只认 APB，挂在 bridge 下面。
-
-APB 的特点：
-
-- 同步协议，所有传输在 `PCLK` 上升沿采样。
-- 不支持流水线。
-- 一次传输至少需要两个时钟周期。
-- 地址和数据不分成独立握手通道。
-- 适合控制寄存器，不适合高带宽连续数据搬运。
-- 在使用桥接器的系统中，由桥接器把 AXI 或 AHB 请求转换为 APB 时序。
+```text
+APB2: 基础（PSEL/PENABLE，无 PREADY）
+APB3: + PREADY（等待状态）、PSLVERR（错误响应）
+APB4: + PSTRB（字节使能）+ PPROT（保护属性）
+APB5: 增加可选唤醒、用户信号等扩展
+```
 
 ### 1.1 与 AXI-Lite 的区别
 
@@ -61,37 +25,23 @@ APB 的特点：
 |---|---|---|
 | 通道 | 5 个独立通道 | 一条访问路径，地址和数据随同一笔操作传递 |
 | 握手 | 每通道 `VALID/READY` | `PSEL/PENABLE/PREADY` |
-| 最少周期 | 单个通道可在 1 拍完成握手 | 一笔访问至少 2 拍 |
+| 访问过程 | 每个通道单独握手，写入还有返回响应 | 一笔访问至少经历两个周期 |
 | 读写并发 | 可并发 | **不能并发** |
 | 写地址和写数据 | AW 和 W 分别握手，先后均可 | 地址与写数据在同一笔访问中保持稳定 |
 | 字节使能 | `WSTRB` | `PSTRB` |
 | 错误响应 | `BRESP`、`RRESP` | `PSLVERR` |
-| 响应粒度 | 写整笔 1 个 B；读每拍 RRESP | 每笔 1 个 |
+| 响应粒度 | 整笔写有一个 B 响应，每拍读都有 RRESP | 每笔 1 个 |
 
 ### 1.2 为什么最少两个周期
 
-APB 把一次传输拆成两个阶段：
+把桥接器发起的一次写展开来看。
 
 ```text
 SETUP  : 选中外设，给出地址、方向、写数据和属性（PSEL=1, PENABLE=0）
 ACCESS : 拉高 PENABLE，等待外设完成（PSEL=1, PENABLE=1）
 ```
 
-**这两个阶段不能合并**（PENABLE 必须先 0 后 1），所以即使外设零等待，一次访问也至少占两个周期。
-
-对比 AXI-Lite：VALID/READY 没有"先 0 后 1"的强制顺序，只要某个上升沿两者同时为 1 就完成，所以最快 1 拍。
-
-> 本质区别：**APB 强制"两阶段先后"（PENABLE 0→1），AXI 允许"同拍握手"（VALID&&READY 同时 1）。**
-
-### 1.3 APB 与存储器总线的直觉区别
-
-APB 更像"访问一个寄存器"：
-
-```text
-选择设备 -> 告诉它访问哪个地址 -> 等它完成 -> 取回数据/错误
-```
-
-它不是用来追求每拍一个数据，也没有 burst、ID、乱序完成等机制。
+即使外设把 `PREADY` 接到常量 1，SETUP 也要单独占一个周期。紧接着的 ACCESS 才有机会完成。APB 没有并行的地址和数据通道，下一笔访问的 SETUP 要等上一笔的 ACCESS 完成后才能开始。
 
 ---
 
@@ -104,7 +54,7 @@ APB 更像"访问一个寄存器"：
 | `PCLK` | Clock -> all | APB 时钟，上升沿采样 |
 | `PRESETn` | System -> all | 低有效复位 |
 | `PADDR` | Master -> Slave | **字节地址**，规范允许最高 32 位 |
-| `PSELx` | Master -> Slave | 选中某个 Slave；通常每个外设一根选择线 |
+| `PSELx` | Master -> Slave | 选中本次传输的外设，通常每个外设有各自的片选线 |
 | `PENABLE` | Master -> Slave | 表示进入 ACCESS 阶段 |
 | `PWRITE` | Master -> Slave | `1` 写，`0` 读 |
 | `PWDATA` | Master -> Slave | 写数据，宽度为 8、16 或 32 位 |
@@ -124,13 +74,13 @@ APB 更像"访问一个寄存器"：
 | `PSTRB` | Master -> Slave | 每个数据字节一位写使能 |
 | `PPROT[2:0]` | Master -> Slave | 特权、安全、数据/指令属性 |
 
-APB5 还定义了可选的 `PWAKEUP`、用户信号、RME 地址空间扩展和接口 check 信号。初学者实现外设时，先完成基础信号、`PREADY`、`PSLVERR` 和 `PSTRB` 即可。
+使用不带 `PREADY` 的旧外设时，常在桥接侧按始终就绪处理。例子中的 `PSTRB` 和 `PPROT` 使用 APB4 接口定义。
 
 ---
 
 ## 3. 三个工作状态
 
-APB 可以用三状态状态机理解：
+一次传输总会经过 SETUP 和 ACCESS。传输之间如果没有空闲周期，完成 ACCESS 后就直接回到 SETUP。
 
 ```mermaid
 stateDiagram-v2
@@ -152,13 +102,13 @@ stateDiagram-v2
 
 **完成条件是 `PSEL && PENABLE && PREADY`**。只有在时钟上升沿同时采到三个信号为 1，当前传输才完成。
 
-**不要只用 `PREADY` 判断完成**，因为规范允许 `PENABLE=0` 时 `PREADY` 取任意值，零等待外设甚至可以把它常接 `1`。
+`PENABLE=0` 时，`PREADY` 可以取任意值。有些零等待外设甚至把 `PREADY` 常接 1，只看它就会把 SETUP 也算作一次完成。
 
-### 3.2 `PENABLE` 不是"外设使能"
+### 3.2 为什么还要看本外设的片选
 
-`PENABLE` 是整个 APB 接口**共享的阶段信号**，不是某个外设独有的片选。
+`PENABLE` 是共享的访问信号。举例来说，正在访问 Timer 时，UART 也能看见 `PENABLE=1`，但它自己的 `PSEL0` 是 0。
 
-某个 Slave 判断自己是否处于有效访问阶段，应使用本外设的 `PSEL_this && PENABLE`，**不能只看共享的 `PENABLE`**。
+所以每个外设都要用自己的 `PSELx` 和共享的 `PENABLE` 一起判断当前是否轮到自己。
 
 ---
 
@@ -166,59 +116,31 @@ stateDiagram-v2
 
 ### 4.1 零等待写
 
-```text
-上升沿       T1              T2              T3
-阶段       SETUP           ACCESS          完成后
-PSEL         1               1               0/1
-PENABLE      0               1               0
-PWRITE       1               1               下一传输
-PADDR       addr            addr             下一地址
-PWDATA      data            data             下一数据
-PREADY       X               1               X
-                         T3 上升沿完成
-```
+假设寄存器位于 `0x10`，要写入 `0x1234`。下表每行是一个周期，完成条件在这一周期末的 `PCLK` 上升沿判断。横线表示这次访问无需采样该值。
 
-流程：
+| 周期 | 阶段 | PSEL | PENABLE | PWRITE | PADDR | PWDATA | PREADY | 结果 |
+|---|---|---:|---:|---:|---|---|---|---|
+| 1 | SETUP | 1 | 0 | 1 | 0x10 | 0x1234 | — | 选中外设 |
+| 2 | ACCESS | 1 | 1 | 1 | 0x10 | 0x1234 | 1 | 写完成 |
 
-1. Master 在 SETUP 阶段拉高 `PSEL`。
-2. 同时给出稳定的 `PADDR`、`PWRITE=1`、`PWDATA`、`PSTRB` 和属性。
-3. 下一周期拉高 `PENABLE`，进入 ACCESS。
-4. 若 `PREADY=1`，在该 ACCESS 周期末的上升沿完成写传输。
-5. 完成后 `PENABLE` 必须拉低。
+第二个周期结束以后，`PENABLE` 必须回到 0。如果没有下一笔访问，片选也一并撤销。
 
-### 4.2 带等待状态的写（PREADY 反压）
+### 4.2 带等待状态的写
 
-```text
-阶段       SETUP     ACCESS     ACCESS     ACCESS      完成后
-PSEL         1          1          1          1           0/1
-PENABLE      0          1          1          1           0
-PREADY       X          0          0          1           X
-PADDR       A1         A1         A1         A1         next
-PWDATA      D1         D1         D1         D1         next
-```
+仍然写同一个寄存器，这次外设要多等两拍。表中省略始终保持的 `PWRITE=1`、写使能和保护属性。
 
-**PREADY 就是 APB 的反压**（和 AXI 的 READY 一个道理）：外设没准备好就拉 0，准备好拉 1。
+| 周期 | 阶段 | PSEL | PENABLE | PADDR | PWDATA | PREADY | 结果 |
+|---|---|---:|---:|---|---|---|---|
+| 1 | SETUP | 1 | 0 | 0x10 | 0x1234 | — | 准备 |
+| 2 | ACCESS | 1 | 1 | 0x10 | 0x1234 | 0 | 等待 |
+| 3 | ACCESS | 1 | 1 | 0x10 | 0x1234 | 0 | 等待 |
+| 4 | ACCESS | 1 | 1 | 0x10 | 0x1234 | 1 | 写完成 |
 
-只要处于 ACCESS 且 `PREADY=0`，Master 必须保持本次传输信息不变：
-
-- `PADDR`
-- `PWRITE`
-- `PSELx`
-- `PENABLE`
-- `PWDATA`
-- `PSTRB`
-- `PPROT`
-- 对应用户信号
-
-这条规则是 APB 协议的核心检查点。
-
-在 ACCESS 期间，若 `PREADY=0`，Master 要保持地址、控制和写数据，等外设完成访问。
+这里延长的是 ACCESS，SETUP 仍只占一拍。等待期间保持片选、地址、方向、写数据、字节使能和相关请求属性。若目标是一个“写一次就入队一次”的 FIFO 数据口，第四拍才计入一次写，不能三个 ACCESS 周期都入队。
 
 ### 4.3 零等待读
 
-1. SETUP：Master 给出 `PSEL=1、PENABLE=0、PWRITE=0` 和目标地址。
-2. ACCESS：下一周期把 `PENABLE` 拉高。
-3. 完成：`PSEL && PENABLE && PREADY` 同时为 1 时，采样 `PRDATA/PSLVERR`。
+读同一个寄存器时，SETUP 周期给出地址 `0x10`，置 `PSEL=1`、`PENABLE=0`、`PWRITE=0`。下一周期拉高 `PENABLE`，若 `PREADY=1`，在这个周期末的上升沿采样 `PRDATA` 和 `PSLVERR`。
 
 ### 4.4 带等待读
 
@@ -226,11 +148,11 @@ PWDATA      D1         D1         D1         D1         next
 
 Master 只在最终完成沿采样 `PRDATA`，所以等待期间的数据不应被提前使用。
 
-工程上常让 Slave 在等待时也保持 `PRDATA` 稳定，便于调试。
+例如前两拍读数据先后为 `0x12`、`0x13`，但 `PREADY` 一直为 0。直到下一拍 `PREADY=1` 且 `PRDATA=0x14`，这次读回的才是 `0x14`。
 
 ### 4.5 读传输时的 `PSTRB`
 
-规范明确要求：**读传输中所有 `PSTRB` 位必须为 `0`**（字节使能只用于写，读没意义）。
+`PSTRB` 只用于写操作。实现这个信号的接口在读传输中要把它的所有位都置 0。
 
 ---
 
@@ -238,7 +160,7 @@ Master 只在最终完成沿采样 `PRDATA`，所以等待期间的数据不应�
 
 ### 5.1 连续访问同一个 Slave
 
-如果下一笔仍访问同一个外设，**`PSEL` 可以保持为 `1`，但 `PENABLE` 必须在两笔传输之间回到 `0`**：
+下一笔仍然访问同一外设时，`PSEL` 可以一直保持为 1。两笔之间仍然需要一个 `PENABLE=0` 的 SETUP 周期。
 
 ```text
 ACCESS(old) -> SETUP(new) -> ACCESS(new)
@@ -246,13 +168,11 @@ PSEL       1       1             1
 PENABLE    1       0             1
 ```
 
-不能连续两个完成周期都保持 `PENABLE=1`，否则没有新传输的 SETUP 阶段。
-
-连续访问同一外设时，`PSEL` 可以保持为高。下一笔传输仍从 SETUP 开始，此时 `PENABLE` 为低。
+判断两笔访问的分界，要看 `PENABLE` 是否回到了 0。只监测 `PSEL` 的上升沿，会把连续访问同一外设的多笔传输漏掉。
 
 ### 5.2 切换到另一个 Slave
 
-通常每个外设有独立的 `PSELx`。完成旧访问后，下一个 SETUP 周期切换选择线：
+每个外设都有自己的片选。从一个外设切换到另一个时，下一笔的 SETUP 周期要撤销旧片选，置起新片选。
 
 ```text
 old_PSEL = 0
@@ -260,21 +180,21 @@ new_PSEL = 1
 PENABLE  = 0
 ```
 
-### 5.3 吞吐率直觉
+### 5.3 三次连续访问要用几个周期
 
-零等待、连续传输情况下，一笔 APB 访问仍至少占两拍：
+把三笔没有等待的访问排在一起，就能数出一共需要几个时钟。
 
 ```text
 SETUP0 ACCESS0 SETUP1 ACCESS1 SETUP2 ACCESS2
 ```
 
-因此 APB 不适合追求每拍传一个数据（对比 AXI burst 一地址多拍）。
+三个零等待的访问一共用了六个周期。若其中一笔额外等待两拍，总共就是八个周期。
 
 ---
 
 ## 6. 写字节使能 PSTRB
 
-**PSTRB 就是 APB 版的 WSTRB** —— 每一位控制一个写数据字节：
+在 32 位数据总线上，`PSTRB` 有 4 位，每一位限定一个字节。
 
 ```text
 PSTRB[0] -> PWDATA[7:0]
@@ -283,7 +203,7 @@ PSTRB[2] -> PWDATA[23:16]
 PSTRB[3] -> PWDATA[31:24]
 ```
 
-32 位数据总线下：
+例如只改寄存器的高两个字节，就把高两位写使能置 1。
 
 | `PSTRB` | 含义 |
 |---|---|
@@ -293,14 +213,9 @@ PSTRB[3] -> PWDATA[31:24]
 | `4'b1111` | 写完整 32 位 |
 | `4'b0000` | 没有字节被更新 |
 
-实现寄存器写入时，应逐字节检查 `PSTRB[i]`，只更新对应的 `PWDATA[i*8 +: 8]`。
+例如原寄存器为 `0x1234_5678`，写入 `0xAABB_CCDD`，`PSTRB=4'b1100`。这次只改高 16 位，写后得到 `0xAABB_5678`。
 
-### 6.1 常见错误
-
-- 把 `PSTRB` 当成位写使能；它是**字节**写使能。
-- 写寄存器时无条件覆盖全部字节。
-- 读传输时仍驱动非零 `PSTRB`。
-- 接口声明的数据宽度不是 8 的整数倍。
+如果写后读到的是 `0xAABB_CCDD`，说明低两个字节也被覆盖了。可以先看波形里 `PSTRB` 是否一直保持 `1100`，再看寄存器写入逻辑有没有逐字节判断使能。
 
 ---
 
@@ -308,19 +223,11 @@ PSTRB[3] -> PWDATA[31:24]
 
 `PSLVERR` 只在 `PSEL && PENABLE && PREADY` 同时成立的最后一个 ACCESS 周期有协议意义。
 
-典型错误来源：
+例如向只读寄存器写入，外设可以返回错误。某个地址未实现，或写使能组合不受支持时如何处理，要看这个外设自己的规定。
 
-- 地址不存在。
-- 写只读寄存器。
-- 读只写寄存器。
-- 不支持的 `PSTRB` 组合。
-- 权限检查失败。
+### 7.1 报错以后，外设的状态可能已经变化
 
-### 7.1 错误并不保证"没有副作用"（重点语义）
-
-**PSLVERR=1 只是说"这次访问的完成状态是失败"，但不保证访问过程中没有产生副作用。**
-
-为什么？因为副作用发生在访问**执行过程中**，而 PSLVERR 只是**结束时汇报的最终状态**。APB 没有"事务回滚"机制，报错后已发生的动作不会自动撤销。
+Arm 规范允许一笔报错的访问已经改变外设状态。比如发起一次 FIFO 写，接口报告错误时，接收逻辑可能已经把这一项存进去了。判断能否重试，要看外设对该错误的具体约定。
 
 | 场景 | 报错时可能已经发生 |
 |---|---|
@@ -328,26 +235,22 @@ PSTRB[3] -> PWDATA[31:24]
 | 读 status（read-to-clear） | 中断标志可能已被清除 |
 | 写 command 寄存器 | 外设可能已被启动 |
 
-> 面试表述：**"收到 PSLVERR 不能假设状态没变。软件应该重新读取外设状态确认实际影响，而不是直接把报错当成'什么都没发生'。"**
-
 ### 7.2 桥接后的响应
 
-AXI-to-APB bridge 通常把：
+在 AXI 到 APB 的桥接器里，读写错误会分别送回 AXI 的两个响应通道。
 
 ```text
 APB read  PSLVERR -> AXI RRESP
 APB write PSLVERR -> AXI BRESP
 ```
 
-**关键**：bridge 不能凭空造 DECERR —— DECERR 通常由 interconnect 产生（地址无法译码），APB 侧只有 PSLVERR 一种错误。
-
-> 面试说：**"APB 的错误只有 PSLVERR，桥把它映射成 AXI 的 SLVERR；DECERR 是 interconnect 的事，不归 APB。"**
+常见的 AXI-to-APB 桥把外设返回的错误映射成 AXI 的 SLVERR。若地址在 AXI 侧就无法译码，则可能在发起 APB 访问之前得到 DECERR。只看 `PSLVERR` 这一位，无法区分不同错误的原因。
 
 ---
 
 ## 8. 保护属性 PPROT
 
-**PPROT[2:0] 和 AXI 的 AxPROT 一模一样**：
+`PPROT` 的三个比特与 AXI 的 `AxPROT` 含义相对应。
 
 | 位 | `0` | `1` |
 |---|---|---|
@@ -355,11 +258,9 @@ APB write PSLVERR -> AXI BRESP
 | `PPROT[1]` | Secure | Non-secure |
 | `PPROT[2]` | Data | Instruction |
 
-`PPROT[2]` 更像提示，不一定能准确代表所有系统行为。
+`PPROT[2]` 用来提示这次访问是否用于取指。
 
 一个外设可以根据 `PPROT` 实现权限检查，例如只有 privileged access 才能写看门狗控制寄存器。
-
-`PPROT` 和 AXI 的 `AxPROT` 都用三个位描述访问属性，可供外设或访问控制逻辑检查。
 
 ---
 
@@ -367,7 +268,7 @@ APB write PSLVERR -> AXI BRESP
 
 ### 9.1 `PADDR` 是字节地址
 
-PADDR 表示**字节地址**（不是字地址）。32 位寄存器常见映射：
+一个 32 位寄存器占 4 个字节。假设寄存器从地址 0 开始连续排布，各自的起始地址如下。
 
 | 地址 | 寄存器 |
 |---|---|
@@ -376,7 +277,7 @@ PADDR 表示**字节地址**（不是字地址）。32 位寄存器常见映射�
 | `0x08` | DATA |
 | `0x0C` | IRQ_EN |
 
-32 位寄存器通常忽略 `PADDR[1:0]`，使用更高位完成 word 地址译码。
+例如访问 `0x04` 就会选中第二个寄存器。若想只修改 CTRL 的高字节，可以使用 CTRL 的对齐地址和相应的 `PSTRB`。
 
 ### 9.2 非对齐地址
 
@@ -409,11 +310,8 @@ interface apb_if #(
 endinterface
 ```
 
-这里列出 APB 协议的全部核心信号。
+在这个接口上写 monitor 时，可以在 `PCLK` 上升沿检查 `PSEL && PENABLE && PREADY`，条件成立再记录一次访问。写操作记录 `PWDATA` 和 `PSTRB`，读操作记录 `PRDATA`，两者都要记录同一次完成时的 `PSLVERR`。
 
 ---
 
-## 参考资料
-
-- Arm, *AMBA APB Protocol Specification*, ARM IHI 0024E, 2023。
-- Arm, *Introduction to AMBA AXI4*, 102202 Issue 01, 2020（用于理解 AXI-to-APB 的系统定位）。
+依据 Arm [AMBA APB Protocol Specification，IHI 0024D](https://documentation-service.arm.com/static/60d5b505677cf7536a55c245) 的第 2 章信号说明和第 3 章传输时序，错误响应见 3.4 节。另见 [Arm 协议文档入口](https://developer.arm.com/documentation/ihi0024)。例子主要用 APB3、APB4 的常见信号。

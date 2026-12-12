@@ -1,55 +1,19 @@
-# AMBA AXI4 学习笔记：Burst、ID、Outstanding 与顺序模型
-
-一次 AXI4 burst 用一个地址请求指定一组数据拍。看波形时，可以用 `AxLEN` 判断有几拍，用 `AxSIZE` 和 burst 类型推算地址，再按 ID 跟踪尚未完成的事务。
-
----
-
-## 0. 协议版本与术语
-
-本文讨论 AMBA 4 AXI4。协议定义以 ARM IHI 0022H 的 AXI4 章节为准，握手和 burst 示例可参阅 Arm《Introduction to AMBA AXI4》。IHI 0022 Issue L 用于对照新版术语，其中的 AXI5 专属功能应按对应版本查阅。
-
-文中用 Master 指发起读写事务的一方，Slave 指响应方。新版资料也使用 Manager 和 Subordinate。
-
-**事务与传输拍**
-
-| 术语 | 含义 |
-|---|---|
-| Transaction | 完整读或写事务 |
-| Transfer / Beat | 一次通道握手传输的数据单元 |
-
----
+# AMBA AXI4 学习笔记
 
 ## 1. AXI4 解决什么问题
 
-AXI4 面向高带宽、低延迟、高频率的片上互连。
+### 1.1 一次地址请求可以传多少数据
 
-与 APB/AXI4-Lite 相比，它增加的核心能力可以归纳为 **3 个词**：
+假设总线宽 32 位，起始地址 `0x1000` 已对齐，DMA 要连续写满 1 KiB。每拍 4 字节，需要 256 个数据拍。
 
-- **Burst**：一个地址请求对应多个 data beat（发 1 次地址，连传多拍）。
-- **ID**：区分多个逻辑事务（订单号）。
-- **Multiple outstanding + 乱序**：前一笔未完成时可以继续发请求，不同 ID 可以乱序完成。
+| 接口和发送方式 | AW 握手 | W 握手 | B 握手 |
+|---|---:|---:|---:|
+| AXI4-Lite 单拍写 | 256 | 256 | 256 |
+| AXI4 一笔 256 拍的 INCR 写 | 1 | 256 | 1 |
 
-典型用途：
+第二行中，发起方 Master（Manager）只需在地址通道上给出一次起点、每拍大小、拍数和地址变化方式。响应方 Slave（Subordinate）就能推算出后续各拍的地址。这种传输叫 burst（突发传输）。
 
-- CPU 与 DDR 控制器。
-- DMA 与系统内存。
-- 高性能加速器读写共享存储器。
-- NoC/interconnect 内部的 memory-mapped 通路。
-
-### 1.1 为什么需要 burst？（AXI-Lite 慢的本质）
-
-**AXI-Lite 慢 ≠ 每拍传得少。** AXI-Lite 每拍 = 整个数据总线宽度（32 位 = 4 字节、64 位 = 8 字节）。慢在**每一笔都重复发地址（AW/AR）+ 收响应（B/R）**——地址和响应是"空转开销"：
-
-```text
-笔1: [发地址] [传4B] [收响应]
-笔2: [发地址] [传4B] [收响应]   ← 地址响应重复几百次！
-```
-
-**burst 用"1 地址换 N 拍"把开销摊薄**：
-
-```text
-笔1: [发地址] [4B][4B]...[共256拍] [收响应]   ← 一次传 2KB
-```
+表里数的是握手次数。AXI 的多个通道可以在同一周期工作，前一笔还没收到响应，后一笔也可能已发出，所以不能把三列相加当作实际时钟周期数。
 
 ### 1.2 AXI 定义的是接口协议
 
@@ -59,14 +23,7 @@ AXI 定义的是两个接口之间的信号和时序，不规定 interconnect �
 Master interface <--- AXI point-to-point ---> Slave interface
 ```
 
-多 Master、多 Slave 系统需要 interconnect 完成：
-
-- 地址译码。
-- 仲裁。
-- 路由。
-- ID 扩展和返回路由。
-- 宽度/协议转换。
-- 缓冲和时序切分。
+例如 CPU 和 DMA 同时访问一片 SRAM，互连先根据地址确定目标，再决定谁先使用目标端口。返回数据时还得找到原来的请求方。CPU、DMA 和 SRAM 各自只需要遵守所在接口上的握手规则。
 
 ---
 
@@ -74,38 +31,28 @@ Master interface <--- AXI point-to-point ---> Slave interface
 
 ### 2.1 Transfer / Beat
 
-一个通道上发生一次 `VALID && READY` 握手，就是一次 transfer（拍）。
+在 `ACLK` 上升沿，某个通道的 `VALID` 和 `READY` 同时为 1，这个通道就完成一次传输（transfer）。读数据通道上完成一次传输，就收到了一个数据拍（beat）。
 
-例如：
+例如，读数据通道的接收条件可以写成下面这样。
 
 ```systemverilog
-// [1] 只有在这个 ACLK 上升沿同时采到 RVALID 和 RREADY，
-// [2] Master 才真正消费一个 read data beat。
+// 只有在这个 ACLK 上升沿同时采到 RVALID 和 RREADY，
+// Master 才真正消费一个 read data beat。
 r_fire = RVALID && RREADY;
 ```
 
-每个 `r_fire` 表示接收一个 read data beat。
+如果 `RVALID` 保持了三个周期，但只有最后一个周期的 `RREADY` 为 1，就只收了一拍。
 
 ### 2.2 Transaction
 
-完整写事务：
+一笔完整的事务（transaction）会用到几个通道。假设数据有 `N = AxLEN + 1` 拍，把各通道上的握手次数放在一起看。
 
-```text
-1 个 AW transfer
-+ N 个 W transfers
-+ 1 个 B transfer
-```
+| 事务 | 地址握手 | 数据握手 | 响应在哪里 |
+|---|---|---|---|
+| 写 | 1 次 AW | N 次 W | 整笔写有 1 次 B 握手 |
+| 读 | 1 次 AR | N 次 R | 每次 R 握手都带读响应 |
 
-完整读事务：
-
-```text
-1 个 AR transfer
-+ N 个 R transfers
-```
-
-其中 `N = AxLEN + 1`。
-
-统计 outstanding 时按事务计数。一笔 burst 只占一笔 transaction，其中可以包含一个或多个数据拍。
+所以开头那笔 1 KiB 写入即使有 256 个数据拍，也只算一笔在途写事务。
 
 ---
 
@@ -120,27 +67,13 @@ flowchart LR
     S -->|"R: 多拍读数据 + RID + RLAST"| M
 ```
 
-每个通道独立握手：
+五个通道都有各自的 `VALID` 和 `READY`。图中的箭头表示有效信息的发送方向，`READY` 由箭头另一头的接收方给出。比如在 R 通道，是 Slave 给出 `RVALID`，Master 给出 `RREADY`。
 
-```text
-AWVALID/AWREADY
-WVALID/WREADY
-BVALID/BREADY
-ARVALID/ARREADY
-RVALID/RREADY
-```
-
-所有 AXI4-Lite 的握手规则在 AXI4 中仍成立：
-
-1. 只在 `VALID && READY` 的上升沿发生 transfer。
-2. Source 不得等待 READY 才拉 VALID。
-3. VALID 拉高后必须保持到握手。
-4. 阻塞期间 payload 必须稳定。
-5. 接口输入和输出之间不能有组合路径。
+发送方有数据就可以置 `VALID`，不能把接收方先置 `READY` 作为前提。接收方可以先表示就绪，也可以等看到 `VALID` 再准备。若本拍 `VALID=1`、`READY=0`，发送方就要把 `VALID` 和这一拍的有效信息保持到握手。接口输入和输出之间不能有组合路径。
 
 ### 3.1 AW/AR 地址通道共有字段
 
-`Ax` 表示 `AW` 或 `AR`：
+下面用 `Ax` 同时指代 `AW` 和 `AR`。例如 `AxLEN` 在写地址通道叫 `AWLEN`，在读地址通道叫 `ARLEN`。
 
 | 信号 | 作用 |
 |---|---|
@@ -167,7 +100,7 @@ RVALID/RREADY
 | `WUSER` | 用户 sideband |
 | `WVALID/WREADY` | 写数据握手 |
 
-**AXI4 没有 `WID`。** 写数据必须按写地址事务的发出顺序出现（这是与读通道最大的不对称）。
+AXI4 的写数据上没有 `WID`，因此两笔写的数据按写地址事务的顺序配对。第 7 节会看到，数据仍然可以比自己的地址先到。
 
 ### 3.3 B 通道
 
@@ -193,31 +126,16 @@ RVALID/RREADY
 
 ## 4. Burst 三要素
 
-描述一个普通 AXI4 burst，至少先看：
-
-```text
-AxADDR  起始地址
-AxLEN   一共有多少 beat（拍数减 1）
-AxSIZE  每个 beat 最多多少字节
-AxBURST 地址如何变化
-```
-
-| 参数 | 类比 |
-|---|---|
-| AxLEN | 搬几个箱子 |
-| AxSIZE | 每个箱子多大 |
-| AxBURST | 箱子怎么摆 |
+拿开头那笔 1 KiB 写入，地址通道上的 `AWLEN=255`、`AWSIZE=2`、`AWBURST=INCR` 分别说明总共 256 拍、每拍最多 4 字节、后续地址递增。读地址里也有相应的三个字段。
 
 ### 4.1 `AxLEN`
 
 ```systemverilog
-// [1] AxLEN 使用"拍数减 1"编码，所以 8'h00 代表 1 beat，8'hFF 代表 256 beats。
-beats = AxLEN + 1;
+// AxLEN 使用"拍数减 1"编码，所以 8'h00 代表 1 beat，8'hFF 代表 256 beats。
+beats = int'(AxLEN) + 1;  // beats 要能保存 256
 ```
 
-**为什么 +1？** 因为 0 也要能表示"传 1 拍"。
-
-例子：
+字段值 0 表示一拍，实际拍数要在编码值上加一。
 
 | `AxLEN` | beat 数 |
 |---:|---:|
@@ -226,20 +144,14 @@ beats = AxLEN + 1;
 | 15 | 16 |
 | 255 | 256 |
 
-**AXI4 的 AxLEN 是 8 位（0~255，最多 256 拍）**；AXI3 只有 4 位（最多 16 拍）——这是 AXI3 vs AXI4 的考点之一。
+AXI4 的 `AxLEN` 是 8 位，AXI3 是 4 位。若把 `8'hff + 1` 的结果放回一个 8 位计数器，就会回到 0。验证时可以用 `int unsigned` 或至少 9 位的变量记录实际拍数。
 
-AXI4 中：
-
-- INCR burst 最多 256 beat。
-- FIXED burst 最多 16 beat。
-- WRAP burst 只能是 2、4、8、16 beat。
-
-**为什么限制不同？** FIXED 地址不变、反复操作同一位置有副作用，限制防止滥用；INCR 是最规矩的访问，放最宽；WRAP 的"环"要求长度是 2 的幂，回绕边界才能对齐。
+长度上限还和突发类型有关。普通 INCR 最多 256 拍，FIXED 最多 16 拍，WRAP 允许 2、4、8 或 16 拍。独占访问还有额外限制，见第 12 节。
 
 ### 4.2 `AxSIZE`
 
 ```systemverilog
-// [1] 左移等价于 2^AxSIZE：SIZE=0/1/2/3 分别表示 1/2/4/8 bytes。
+// 左移等价于 2^AxSIZE：SIZE=0/1/2/3 分别表示 1/2/4/8 bytes。
 bytes_per_beat = 1 << AxSIZE;
 ```
 
@@ -254,26 +166,20 @@ bytes_per_beat = 1 << AxSIZE;
 | `3'b110` | 64 |
 | `3'b111` | 128 |
 
-`AxSIZE` 不能超过接口数据总线宽度。
+`2^AxSIZE` 表示每拍最多能传的字节数，不能超过数据总线一拍能承载的字节数。
 
-**注意字节和位的换算**：64-bit 总线 = 8 字节（64÷8），最大合法 `AxSIZE=3`（2³=8 字节）。**AxSIZE 是"字节数取 2 的对数"，不是位数。**
-
-| 总线宽度 | 字节数 | AxSIZE 合法上限 |
-|---|---|---|
-| 32 位 | 4 B | 2（2²=4） |
-| 64 位 | 8 B | 3（2³=8） |
-| 128 位 | 16 B | 4 |
+例如，64 位总线一次能放 8 个字节，所以最大合法值为 `AxSIZE=3`。若只访问一个 32 位字，填 2 即可。
 
 ### 4.3 `AxBURST`
 
 | 编码 | 类型 | 地址行为 | 常见用途 |
 |---|---|---|---|
-| `2'b00` | FIXED | 每 beat 地址相同 | FIFO 端口（自动售货机：同一按钮，内容不同） |
-| `2'b01` | INCR | 每 beat 按 size 增加 | 普通连续内存（门牌号） |
-| `2'b10` | WRAP | 达到边界后回绕 | cache line fill（旋转寿司） |
+| `2'b00` | FIXED | 每拍地址相同 | 连续访问 FIFO 数据口 |
+| `2'b01` | INCR | 从对齐基址按拍递增 | 连续内存读写 |
+| `2'b10` | WRAP | 到达边界后回绕 | 填充缓存行 |
 | `2'b11` | Reserved | 不允许 | - |
 
-**三种类型对比**（同一参数：4 拍、每拍 4 字节、起始 0x1008）：
+把起始地址都设为 `0x1008`，连续传四拍，每拍 4 字节，三种方式就有了三条不同的地址序列。
 
 ```text
 FIXED:  0x1008 → 0x1008 → 0x1008 → 0x1008   （地址不变）
@@ -281,13 +187,13 @@ INCR:   0x1008 → 0x100C → 0x1010 → 0x1014   （每拍 +4）
 WRAP:   0x1008 → 0x100C → 0x1000 → 0x1004   （到 16 字节边界回绕）
 ```
 
-**WRAP 为什么回绕？** 4 拍 × 4 字节 = 16 字节是一个"环"（0x1000~0x100F），走到底就绕回环头。cache 用 WRAP 实现 critical-word-first 填充：先传 CPU 要的字，再回绕补齐整行。
+4 拍乘以 4 字节得到一个 16 字节的回绕区间 `0x1000～0x100F`。假如 CPU 最先需要的是 `0x1008` 处的字，就从它读起，读到区间末尾后再补齐前半段。
 
 ---
 
 ## 5. Burst 地址计算
 
-定义：
+从地址通道拿到 `AxADDR`、`AxSIZE` 和 `AxLEN` 之后，先算出单拍字节数、总拍数以及向下对齐的起始地址。
 
 ```text
 Start_Address   = AxADDR
@@ -296,7 +202,7 @@ Burst_Length    = AxLEN + 1
 Aligned_Address = floor(Start_Address / Number_Bytes) * Number_Bytes
 ```
 
-**地址序列**：
+对 INCR 类型，按下面的公式从第 1 拍开始编号。
 
 ```text
 Address_1 = Start_Address（首拍用原始地址）
@@ -307,7 +213,7 @@ Address_N = Aligned_Address + (N-1) × Number_Bytes（第 N 拍，N≥2）
 
 第一拍地址就是 `Start_Address`。后续 beat 按 `Number_Bytes` 递增，非对齐首拍之后从对齐边界继续。
 
-例 1（对齐起点）：
+例如从 `0x1008` 开始，每次增加 4，第一拍正好对齐。
 
 ```text
 64-bit data bus
@@ -322,7 +228,7 @@ AxBURST = INCR
 拍4: 0x1014
 ```
 
-例 2（非对齐起点）：
+再把起点改到 `0x1003`。第二拍会从 `0x1004` 开始，这一点从下面的计算能看出来。
 
 ```text
 64-bit data bus
@@ -340,7 +246,7 @@ Aligned_Address = floor(0x1003 / 4) * 4 = 0x1000
 拍4: 0x1000 + 3×4 = 0x100C
 ```
 
-有效 byte lane 还要结合数据总线宽度和 `WSTRB` 判断（见第 6 节）。
+写操作还要根据总线宽度和 `WSTRB` 判断哪几个字节会更新。
 
 ### 5.2 FIXED burst
 
@@ -348,14 +254,11 @@ Aligned_Address = floor(0x1003 / 4) * 4 = 0x1000
 Address_N = Start_Address
 ```
 
-每拍访问同一地址和同一组允许的 byte lane。常用于向 FIFO data register 连续 push/pop。
+比如往 FIFO 的数据寄存器里连续写四个字，四拍使用同一个地址，允许的字节通道范围也一样。具体写入哪些字节，可以逐拍改变 `WSTRB`。
 
 ### 5.3 WRAP burst
 
-限制：
-
-- 起始地址必须对齐到每 beat 大小。
-- beat 数只能为 2、4、8、16。
+WRAP 的起点要按每拍的字节数对齐，长度只能取 2、4、8、16 拍。回绕区间的大小等于一笔事务的总字节数。
 
 ```text
 total_bytes   = Number_Bytes * Burst_Length
@@ -363,7 +266,7 @@ wrap_boundary = floor(Start_Address / total_bytes) * total_bytes
 upper_boundary = wrap_boundary + total_bytes
 ```
 
-例：
+例如从 `0x1C` 开始读四个 32 位字，回绕区间为 `0x10～0x1F`。第一个字就在区间末端，所以下一拍直接回到 `0x10`。
 
 ```text
 Start = 0x1C
@@ -376,25 +279,25 @@ wrap boundary = 0x10
 
 ### 5.4 4KB 边界规则
 
-**一个 AXI burst 不能跨越 4KB 地址边界。**
+同一笔 burst 的传输必须落在同一个 4 KiB 地址区间内。这样一条地址请求不会横跨两个按这一边界划分的目标。只检查最后一次握手时的 `WSTRB` 会漏掉违反地址规则的请求。
+
+对 INCR，先将起始地址向下对齐到单拍字节数，再计算最后一个可能访问的字节。这里假设地址计算已扩位，能保存最高位进位。
 
 ```text
-burst 的首地址和最后一个被访问的字节，必须在同一个 4KB 页内。
+last_byte = Aligned_Address + Burst_Length × Number_Bytes - 1
+合法条件   = floor(Start_Address / 4096) == floor(last_byte / 4096)
 ```
 
-原因是 4KB 常是最小页或地址译码边界，跨越后可能落到不同 Slave 或不同属性区域。
+设 `AxADDR=0x1FFC`，`AxSIZE=3`，`AxLEN=3`。对齐基址为 `0x1FF8`，最后一个字节为 `0x1FF8 + 4×8 - 1 = 0x2017`。
 
-常用检查：
+| 拍号 | 起始地址 | 允许的字节范围 |
+|---|---|---|
+| 1 | `0x1FFC` | `0x1FFC～0x1FFF` |
+| 2 | `0x2000` | `0x2000～0x2007` |
+| 3 | `0x2008` | `0x2008～0x200F` |
+| 4 | `0x2010` | `0x2010～0x2017` |
 
-```systemverilog
-// [1] 这里只表达"首地址与最后一个被访问字节仍在同一 4KB 页"的思路。
-// [2] 真正计算 end_addr 时必须考虑 burst 类型、长度、size、非对齐和 wrap 行为。
-(start_addr[ADDR_WIDTH-1:12] == end_addr[ADDR_WIDTH-1:12])
-```
-
-**例**：`AxADDR=0x1FFC`，`AxSIZE=3`（8 字节），`AxLEN=3`（4 拍）→ 覆盖 0x1FFC~0x2003，末地址 0x2003 的页号（[31:12]=0x2）与首地址（0x1）不同 → **跨越 0x2000 边界，非法**。
-
----
+第二拍已经进入下一个区间。这笔请求不合法。要传完这 28 字节，可以拆成一笔从 `0x1FFC` 开始的 4 字节单拍传输，以及一笔从 `0x2000` 开始、每拍 8 字节的三拍 INCR。拆分后每笔都要有自己的请求和完成响应。
 
 ## 6. 非对齐传输与 byte lane
 
@@ -402,7 +305,7 @@ burst 的首地址和最后一个被访问的字节，必须在同一个 4KB 页
 
 若 `AxADDR` 不是 `2^AxSIZE` 的整数倍，就是非对齐起始地址。
 
-例如：
+取 `AxSIZE=2`，一拍最多传 4 个字节。
 
 ```text
 AxSIZE=2 -> 每 beat 最多 4 bytes
@@ -410,32 +313,27 @@ AxSIZE=2 -> 每 beat 最多 4 bytes
 AxADDR=0x1002 -> 非对齐
 ```
 
-**非对齐只影响首拍**：首拍从原始地址开始，只使用部分字节；从第 2 拍起地址对齐，每拍传满 SIZE 字节。
+INCR 的非对齐起点会缩小首拍允许的范围。后续地址从对齐基址继续递增。FIXED 每拍仍使用相同地址，WRAP 则要求起始地址按单拍大小对齐。
 
 ### 6.2 byte lane 是什么
 
-数据总线被分成 N 个字节的"车道"（lane），每个车道放 1 字节。64 位总线 = 8 个 lane：
+把 64 位数据总线按每 8 位一组编号，就得到 8 个 byte lane。
 
 ```text
 lane 7  lane 6  lane 5  lane 4  lane 3  lane 2  lane 1  lane 0
 [63:56] [55:48] [47:40] [39:32] [31:24] [23:16] [15:8]  [7:0]
 ```
 
-**地址怎么决定从哪个 lane 开始？** 地址低 log2(总线字节数) 位 = 本拍第一个字节所在的 lane 号（64 位总线看低 3 位，8 个 lane 绕一圈）。
+在 64 位总线上，一个总线字包含 8 个字节。字节地址的低三位就是它对应的 lane 号。比如 `0x1005` 的低三位是 `101`，这个字节放在 lane 5。
 
-### 6.3 非对齐首拍的有效字节（两个 mod 别混）
+### 6.3 首拍可以用哪几个字节
 
-| 计算 | 用什么 | 例 0x1005 |
-|---|---|---|
-| **首拍有效字节数** = Number_Bytes - (addr mod Number_Bytes) | mod **SIZE(4)** | 4 - (0x1005 mod 4) = **3 字节** |
-| **从哪个 lane 开始** = addr mod 总线字节数 | mod **总线(8)** | 0x1005 mod 8 = **5 → lane 5** |
+假设 64 位总线上的一笔 INCR 写从 `0x1005` 开始，`AWSIZE=2`，`AWLEN=3`。计算时会用到两个不同的宽度。
 
-**为什么？** 两个 mod 回答两个不同的问题：
+- 看单拍大小。4 字节对齐的范围是 `0x1004～0x1007`，从 `0x1005` 起还剩 `4 - (0x1005 mod 4) = 3` 个字节。
+- 看数据总线宽度。`0x1005 mod 8 = 5`，因此这三个字节使用 lane 5、6、7。
 
-- **mod SIZE**：协议层——burst 从第 2 拍起地址对齐到 SIZE，所以首拍只能覆盖"从起始地址到下一个 SIZE 对齐边界"的字节；
-- **mod 总线字节数**：物理层——lane 是数据总线的固定车道，地址每 +1 往后挪一个车道，8 个车道绕一圈。
-
-**完整示例**：64 位总线，`AxADDR=0x1005`，`AxSIZE=2`（4 字节），`AxLEN=3`（4 拍），INCR，写方向：
+假设把每一拍允许写入的字节都写满，波形中的 `WSTRB` 如下。
 
 | 拍 | 地址 | 起点 lane | 有效 lane | WSTRB | 覆盖字节 |
 |---|---|---|---|---|---|
@@ -444,85 +342,43 @@ lane 7  lane 6  lane 5  lane 4  lane 3  lane 2  lane 1  lane 0
 | 拍3 | 0x100C | lane 4 | lane 4~7 | `1111_0000` | 0x100C~0x100F |
 | 拍4 | 0x1010 | lane 0 | lane 0~3 | `0000_1111` | 0x1010~0x1013 |
 
-**验证无重叠**：总覆盖 0x1005~0x1013 = 15 字节 = 4拍×4B - 1（偏移）。每个字节恰好传一次，无重叠、无空洞。
+四拍分别写了 3、4、4、4 字节，合起来正好覆盖 `0x1005～0x1013` 这连续的 15 个字节。
 
 ### 6.4 写数据由 `WSTRB` 最终限定
 
-`WSTRB[n]` 对应 `WDATA[8n +: 8]`。
+在 SystemVerilog 中，`WSTRB[n]` 对应 `WDATA[8*n +: 8]`。
 
-Slave 只更新 strobe 为 1 的 byte lane。
+对支持逐字节写入的存储器，只有对应 `WSTRB` 位为 1 的字节才会更新。即使整拍 `WSTRB` 为 0，只要发生了握手，这拍仍计入 burst 长度。
 
-关键检查：`WSTRB` 不能宣称本 beat 地址范围之外的 byte lane 有效。
+回到上表，首拍只能在 lane 5～7 上置写使能。如果这一拍观察到 `WSTRB=1111_0000`，多出来的 lane 4 就会指向起始地址之前的 `0x1004`。
 
 ### 6.5 窄传输
 
-64-bit 数据总线上执行 32-bit transfer：
-
-```text
-data bus bytes = 8
-AxSIZE = 2 -> 4 bytes/beat
-```
-
-根据地址低位，本 beat 使用低 4 个或高 4 个 byte lane。**数据总线宽不等于每拍一定传满整条总线**——每拍宽度由 `AxSIZE` 决定。
+单拍大小比总线宽度小，称为窄传输。例如 64 位总线上做 4 字节的对齐 INCR 写，从 `0x1000` 开始时，第一拍用低四个字节通道，下一拍地址为 `0x1004`，改用高四个字节通道。两拍都是 `AWSIZE=2`。
 
 ---
 
 ## 7. 写事务
 
-> **完整写事务流程（三步走）：① AW 握手（1 拍）→ ② W 握手 ×N（数据拍，WLAST 标记最后）→ ③ B 握手（1 拍响应）。**
+一笔写包含一次 AW、若干次 W 和一次 B。下面设 `AWID=2`，`AWLEN=3`，`AWSIZE=2`，起点为 `0x1000`。只列出各上升沿实际发生的握手，横线表示该通道这一拍没有传输。
 
-一次多拍写 burst 的完整示例：
+| 上升沿 | AW | W | B |
+|---|---|---|---|
+| 1 | — | D0 | — |
+| 2 | 地址和 ID 2 | D1 | — |
+| 3 | — | D2 | — |
+| 4 | — | D3，WLAST=1 | — |
+| 5 | — | — | BID=2，OKAY |
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant M as Master
-    participant S as Slave
-    M->>S: AW(ID=2, ADDR=0x1000, LEN=3, SIZE=2)
-    M->>S: W(data0, WLAST=0)
-    M->>S: W(data1, WLAST=0)
-    M->>S: W(data2, WLAST=0)
-    M->>S: W(data3, WLAST=1) ← 最后一拍
-    S-->>M: B(BRESP=OKAY) ← 事务完成
-    Note over M,S: ① AW 握手 → ② W×N 数据 → ③ B 响应
-```
-
-```text
-AW(ID=2, ADDR=0x1000, LEN=3, SIZE=2)   ← ① 地址握手，请求 4 拍数据
-W(ID=2, data0, WLAST=0)                 ← ② 第 1 拍数据
-W(ID=2, data1, WLAST=0)                 ← ② 第 2 拍数据
-W(ID=2, data2, WLAST=0)                 ← ② 第 3 拍数据
-W(ID=2, data3, WLAST=1)                 ← ② 第 4 拍（最后一拍）
-B(ID=2, BRESP=OKAY)                     ← ③ 响应回来，事务完成
-```
-
-注意：**AXI4 的 W 通道没有 WID**（写数据按 AW 顺序归属）—— 这是与读通道最大的不对称。
+这里第一拍数据比地址早到。接收端如果能暂存数据，可以先握手。没有缓冲空间时，可以等收到地址再拉高 `WREADY`。
 
 ### 7.1 AW 与 W 没有固定时序关系
 
-合法情况：
-
-```text
-AW 在 W 前
-W 在 AW 前
-AW 与 W 同拍
-```
-
-interconnect 负责把地址和写数据重新对齐并路由到正确 Slave。
+除了上面的数据先到，地址也可以先到，还可以和首拍数据一起握手。互连拿到地址后才能确定要把数据送往哪个目标。
 
 ### 7.2 W beat 计数
 
-每次：
-
-```systemverilog
-// [1] beat 计数、WLAST 检查和写数据入队都只能由 w_fire 触发，
-// [2] WVALID 单独为 1 只表示 Source 正在等待 Receiver。
-w_fire = WVALID && WREADY;
-```
-
-才增加已接收 beat 数。
-
-期望：
+在每个上升沿检查 `WVALID && WREADY`。这个条件成立，才把已接收的数据拍数加一。如果数据早于地址到达，可以先记录它们和 `WLAST`，等 AW 到达后再核对长度。
 
 ```text
 总 W fire 数 = AWLEN + 1
@@ -532,31 +388,27 @@ w_fire = WVALID && WREADY;
 
 ### 7.3 WLAST 与反压对齐
 
-**WLAST=1 必须出现在"实际握手成功（WVALID && WREADY）"的最后一拍。** 若 Slave 反压（WREADY=0）拖了几拍，WLAST 要跟着往后挪——**WLAST 跟"实际传输的拍"对齐，不跟"名义拍号"对齐**。
-
-**反压拖长的是周期数，不是拍数**：无论反压多少拍，实际握手永远是 LEN+1 次，WLAST 永远在第 LEN+1 次实际握手上。
-
-示例（AWLEN=3，中间反压 2 拍）：
+假设 `AWLEN=3`，前三拍数据已经传完，接收端在最后一拍突然拉低 `WREADY`。发送端已经给出末拍 D3，就要同时保持 `WVALID`、`WDATA`、`WSTRB` 和 `WLAST`，直到握手。以下各列取自时钟上升沿。
 
 ```text
-拍2: W d0, WLAST=0   ← 第 1 次握手
-拍3: W d1, WREADY=0  ← 反压第 1 拍（不算握手）
-拍4: W d1, WREADY=0  ← 反压第 2 拍（不算握手）
-拍5: W d1, WLAST=0   ← 第 2 次握手（补传成功）
-拍6: W d2, WLAST=0   ← 第 3 次握手
-拍7: W d3, WLAST=1   ← 第 4 次握手 = 最后一次 → WLAST=1
+上升沿       1   2   3   4   5   6
+WVALID       1   1   1   1   1   1
+WREADY       1   1   1   0   0   1
+WDATA       D0  D1  D2  D3  D3  D3
+WLAST        0   0   0   1   1   1
+累计接收     1   2   3   3   3   4
 ```
 
-**为什么需要 WLAST？** 接收方（Slave 收 W）可能不知道或不想数拍数——WLAST 直接告诉它"结束了"。
+第 4 个沿就能看到 `WLAST=1`，到第 6 个沿才真正接收末拍。把 `WLAST` 和 `WREADY` 相与之后再输出，会让发送方的有效信息依赖接收方是否就绪。
 
 ### 7.4 B 响应依赖
 
-AXI4 Slave 必须等以下条件都发生后才断言对应 `BVALID`：
+AXI4 中给出对应的 `BVALID` 之前，Slave 要等两件事都完成。
 
 - 写地址已握手。
 - 最后一个写数据 beat 已握手，即 `WVALID && WREADY && WLAST`。
 
-`BVALID` 出现不需要等待 `BREADY`。Slave 先给出响应，Master 决定何时接收。
+条件都满足以后，Slave 不得等 `BREADY` 拉高才给出 `BVALID`。如果 Master 已经准备好接收响应，`BREADY` 可以更早为 1。
 
 ### 7.5 写数据顺序
 
@@ -569,83 +421,41 @@ W burst A 的全部 beats
 W burst B 的全部 beats
 ```
 
-不能把 A、B 的 W beats 交织（写交织 AXI4 不支持，AXI3 支持）。
+可以在同一笔 W 数据中间插入空闲周期，但不能把另一笔的 W 数据穿插进来。AXI3 中存在可选的写数据交织，AXI4 已取消 `WID`。
 
 ### 7.6 写响应可以乱序吗
 
 不同 ID 的写响应可以乱序返回，只要 Slave/interconnect 支持。
 
-同一 ID、同一目标的响应必须保持请求顺序。
+在同一个 Master 接口上，同一 ID 的写响应必须按写请求顺序返回。即便请求分给不同目标，也要由互连在这个接口上维护顺序。
 
 ---
 
 ## 8. 读事务
 
-> **完整读事务流程（四步走）：① AR 握手（1 拍）→ ② Slave 处理等待（可能几拍）→ ③ R 握手 ×N（数据拍，RLAST 标记最后）→ ④ 完成。**
-
-一次多拍读 burst 的完整示例：
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant M as Master
-    participant S as Slave
-    M->>S: AR(ID=2, ADDR=0x1000, LEN=3, SIZE=2)
-    Note over S: Slave 处理中（可能等几拍）
-    S-->>M: R(data0, RLAST=0)
-    S-->>M: R(data1, RLAST=0)
-    S-->>M: R(data2, RLAST=0)
-    S-->>M: R(data3, RLAST=1) ← 最后一拍，完成
-    Note over M,S: ① AR 握手 → ② 等待 → ③ R×N 数据 → ④ 完成
-```
+一笔读先在 AR 通道给出地址，再从 R 通道接收数据和每拍的状态。下面只列出成功握手的拍。
 
 ```text
-AR(ID=2, ADDR=0x1000, LEN=3, SIZE=2)   ← ① 地址握手，请求 4 拍数据
-...（Slave 处理中，可能等几拍）          ← ② 等待
-R(ID=2, data0, RLAST=0)                 ← ③ 第 1 拍数据
-R(ID=2, data1, RLAST=0)                 ← ③ 第 2 拍数据
-R(ID=2, data2, RLAST=0)                 ← ③ 第 3 拍数据
-R(ID=2, data3, RLAST=1)                 ← ③ 第 4 拍（最后一拍）→ ④ 完成
+AR(ID=2, ADDR=0x1000, LEN=3, SIZE=2)   请求 4 拍数据
+R(ID=2, data0, RLAST=0)
+R(ID=2, data1, RLAST=0)
+R(ID=2, data2, RLAST=0)
+R(ID=2, data3, RLAST=1)                末拍握手，这笔读完成
 ```
 
-**关键**：R 通道每个数据拍都带 **RID**（对应该请求）、**RRESP**（该拍状态）、**RLAST**（最后一拍标记）——即使拍被乱序/交织打乱，Master 也能靠 RID + RLAST 重新拼装。
+### 8.1 从读请求到第一拍数据
 
-### 8.1 AR 请求
+AR 握手时，Slave 收到这笔突发的地址、ID、长度、大小和其他属性。对应的读数据必须等这次请求被接收后才能给出。Slave 可以花几个周期访问存储器，有了可返回的数据就要独立给出 `RVALID`，不能等 Master 先置 `RREADY`。
 
-一次 AR handshake 携带完整 burst 描述：
+### 8.2 怎样识别最后一拍
 
-```text
-ARID, ARADDR, ARLEN, ARSIZE, ARBURST, attributes
-```
+每次 R 握手都同时收到 `RID`、`RDATA`、`RRESP` 和 `RLAST`。看 `RID` 找到对应的请求，再按这笔请求已经接收的拍数检查 `RLAST`。上例 `ARLEN=3`，前三拍的 `RLAST` 应为 0，第四拍为 1。
 
-### 8.2 R 返回
+若末拍被反压，发送端持续给出 `RVALID=1`、`RLAST=1` 和相同的数据、ID、响应。Master 在 `RVALID && RREADY && RLAST` 同时成立的上升沿才把这笔读从在途列表里移除。
 
-每个 read beat 都携带：
+### 8.3 读数据交织与乱序
 
-```text
-RID + RDATA + RRESP + RLAST
-```
-
-每个 `RVALID && RREADY` 才消费一拍。
-
-### 8.3 `RRESP` 是逐 beat 的
-
-读 burst 的每一个 beat 都有 `RRESP`。不同 beat 可以出现不同响应，不能只看最后一拍。
-
-### 8.4 `RLAST`
-
-对于 `ARLEN=N-1`：
-
-```text
-前 N-1 个已握手 R beat：RLAST=0
-第 N 个已握手 R beat：RLAST=1
-```
-
-与写方向同理：**RLAST=1 必须出现在实际握手成功（RVALID && RREADY）的最后一拍**，Master 反压时（RREADY=0）RLAST 跟着往后挪。RLAST 与 WLAST 的作用相同——告诉接收方"burst 结束，准备收尾"。
-
-### 8.5 读数据交织与乱序
-
-不同 RID 的事务可以乱序完成。支持读交织的实现甚至可以在 beat 粒度交替返回不同 RID：
+两笔读使用不同 ID，返回顺序可能改变。若接口支持读数据交织，还能像下面这样轮流返回两笔读的数据。
 
 ```text
 R(ID=1, beat0)
@@ -654,7 +464,7 @@ R(ID=1, beat1, last)
 R(ID=2, beat1, last)
 ```
 
-但同一 ID 的事务返回顺序必须符合 ordering 规则。
+这里两笔读的末拍仍按 ID 1、ID 2 的顺序出现。若两笔读用了相同的 ID，就得先返回第一笔的全部数据，才能开始第二笔。
 
 ---
 
@@ -662,17 +472,14 @@ R(ID=2, beat1, last)
 
 | 编码 | 名称 | 含义 |
 |---|---|---|
-| `2'b00` | OKAY | 普通成功；也可表示 exclusive write 未成功更新 |
+| `2'b00` | OKAY | 普通访问成功，也用于表示独占操作未取得独占成功响应 |
 | `2'b01` | EXOKAY | exclusive access 成功 |
 | `2'b10` | SLVERR | 已到达 Slave，但操作失败 |
 | `2'b11` | DECERR | interconnect 无法译码到目标 |
 
 ### 9.1 `SLVERR` 与 `DECERR`
 
-```text
-DECERR：不知道该把请求送到哪里（地址映射空洞）
-SLVERR：送到了某个 Slave，但它拒绝或执行失败
-```
+同样是写一个不存在的寄存器，如果地址落在未映射区域，互连通常返回 `DECERR`。如果已选中了某个外设，只是这个外设拒绝该偏移的写入，它可以返回 `SLVERR`。两种情况应从不同的位置开始查。
 
 ### 9.2 写响应与读响应粒度
 
@@ -681,70 +488,45 @@ SLVERR：送到了某个 Slave，但它拒绝或执行失败
 读：每个 data beat 都有一个 RRESP
 ```
 
-**为什么？** 读数据是逐拍从 Slave 流出，每拍可独立报状态；写是整批送到，Slave 收完统一给结果。
-
-**错误也必须保持协议完整**：即使某拍 SLVERR，剩余拍仍要传完、WLAST/RLAST 仍要对齐，不能中途断。
+比如四拍读的第二拍报告 SLVERR，接收端仍要完成余下的传输。可以丢弃出错数据，但不能因为发生了一次错误就把整笔 burst 提前截断。
 
 ---
 
 ## 10. ID、Outstanding 与乱序
 
-这是完整 AXI4 与 Lite 的核心差异。
-
 ### 10.1 Outstanding
 
-地址请求已经握手、最终响应却还没回来，这笔事务就叫 outstanding。白话说，就是"已经下单，但还没有收完货"。
+从接口上统计已接受的读请求，每次 AR 握手加一，每次带 `RLAST` 的 R 握手减一。假设下面两笔请求各有两拍数据。
 
-例如：
+| 上升沿 | 请求 | 接收的数据 | 沿后在途笔数 |
+|---|---|---|---:|
+| 1 | ARID=0 | — | 1 |
+| 2 | ARID=1 | — | 2 |
+| 3 | — | RID=1，第 1 拍 | 2 |
+| 4 | — | RID=1，末拍 | 1 |
+| 5 | — | RID=0，第 1 拍 | 1 |
+| 6 | — | RID=0，末拍 | 0 |
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant M as Master
-    participant S as Slave
-    M->>S: AR(ID=0) 握手成功
-    Note over M: 请求0 outstanding（未收完货）
-    M->>S: AR(ID=1) 不等请求0，继续发
-    Note over M: 此时 2 笔 outstanding 读事务
-    S-->>M: R(ID=0, 最后一拍) → 请求0 完成
-    S-->>M: R(ID=1, 最后一拍) → 请求1 完成
-```
-
-```text
-AR(ID=0) 已握手，还没收到最后 R beat
-Master 又发送 AR(ID=1)
-```
-
-此时有两笔 outstanding read transactions。
-
-**outstanding 深度** = 系统里最多能同时挂多少笔未完成事务 = `min(Master 支持数, Slave 支持数)`——由硬件缓冲槽位决定，不是由 ID 数量决定（ID 决定"能不能区分"，缓冲决定"能挂几笔"）。
+这个接口最多同时观察到两笔读请求。实际能保持多少笔在途，取决于发起方、互连和接收方各自的接收能力及缓冲资源。可以多次使用同一个 ID，所以仅看 ID 位宽算不出在途深度。
 
 ### 10.2 为什么需要 ID
 
 如果返回顺序与请求不同，Master 需要知道每个响应属于哪笔请求。
 
-ID 就像事务的编号（订单号）。不同编号可以并行处理和乱序返回；相同编号则提供必要的顺序约束。
+假设连续发出 ARID 为 5、5、8 的三笔读。收到 `RID=8` 时可以直接去找第三笔，收到第一个 `RID=5` 时则要匹配第一笔。
 
 ```text
 ARID -> RID
 AWID -> BID
 ```
 
-**同 ID 可以发多个事务，但必须按"先发先回"配对**——因为 ID 相同就无法区分，顺序是唯一的配对机制；不同 ID 靠编号区分，可以乱序。
+写检查器时，可以为每个 ID 维护一个按发出顺序排好的队列。收到一拍 R，按 RID 找队列，检查队首的拍号和末拍标志。直到最后一拍握手，才把队首弹出。
 
 ### 10.3 基本顺序保证
 
-同一通道、同一 ID、同一目标的事务按序。
+在同一个发起接口上，读和写分开看。同 ID 的读要按读请求顺序返回，同 ID 的写要按写请求顺序返回。不同 ID 可以有不同的完成顺序。
 
-协议通常不自动保证以下情况之间的顺序：
-
-- 不同 Master。
-- 读与写之间。
-- 不同 ID。
-- 不同目标区域。
-- 不同 memory location。
-
-若软件/硬件算法需要额外顺序，Master 必须等待前一事务响应，或使用架构规定的 barrier/同步机制。
+同时发出 `AWID=5` 的写和 `ARID=5` 的读，并不能靠数字相同就保证读到新值。若读依赖前面的写，发起方要先满足相应的完成和排序条件。对外设，还要考虑写响应与外设内部动作完成之间的差别。
 
 ### 10.4 ID 不是地址
 
@@ -752,7 +534,7 @@ ID 表示逻辑事务流，不用于地址译码。相同 ID 可以访问不同�
 
 ### 10.5 Interconnect 扩展 ID
 
-多 Master interconnect 常在原 ID 前附加 Master port 编号：
+假设 CPU 和 DMA 都发出了 ID 为 3 的读请求。互连可以在原 ID 前面拼上发起端口号，区分这两笔请求。
 
 ```text
 {master_port, original_id}
@@ -762,110 +544,46 @@ ID 表示逻辑事务流，不用于地址译码。相同 ID 可以访问不同�
 
 ### 10.6 乱序与交织的区别
 
-**乱序（Out-of-Order）= 事务级重排**：整笔事务作为整体，谁先完成谁先回，每笔内部拍连续。
+先发两笔读 A 和 B，ID 不同，各有两拍数据。按每次 R 通道握手列出四种合法的返回序列。这里假设接收接口支持读交织。
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant M as Master
-    participant S as Slave
-    M->>S: AR(ID=A) 事务A
-    M->>S: AR(ID=B) 事务B
-    Note over S: 乱序：整笔换顺序，笔内连续
-    S-->>M: R(B, beat0) → R(B, beat1)
-    S-->>M: R(A, beat0) → R(A, beat1)
-```
-
-```text
-请求: 事务A(2拍)  事务B(2拍)
-乱序: R(B0) R(B1) R(A0) R(A1)   ← 整笔换顺序，笔内连续
-```
-
-**交织（Interleaving）= 拍级穿插**：不同 ID 的数据拍互相穿插，每笔内部拍不连续。
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant M as Master
-    participant S as Slave
-    M->>S: AR(ID=A) 事务A
-    M->>S: AR(ID=B) 事务B
-    Note over S: 交织：拍级穿插，笔内不连续
-    S-->>M: R(A, beat0) → R(B, beat0)
-    S-->>M: R(A, beat1) → R(B, beat1)
-```
-
-```text
-交织: R(A0) R(B0) R(A1) R(B1)   ← 拍级穿插
-```
-
-| | 乱序 | 交织 |
+| R 握手顺序 | 谁先完成 | 是否交织 |
 |---|---|---|
-| 重排单位 | 整笔事务 | 单个拍 |
-| 笔内拍连续吗 | 连续 | 不连续 |
-| 实现依据 | ID | 每拍带 RID + RLAST 拼装 |
+| A0 A1 B0 B1 | A，按序 | 否 |
+| B0 B1 A0 A1 | B，乱序 | 否 |
+| A0 B0 A1 B1 | A，按序 | 是 |
+| A0 B0 B1 A1 | B，乱序 | 是 |
 
-**交织深度**：1 = 先收完一笔的拍才能收另一笔（= 不交织）；>1 = 可同时交替接收多笔。**AXI4 读支持交织、写不支持**（写无 WID 无法区分，AXI3 写支持）。
+看末拍的先后，可以判断完成顺序。看一笔还没结束时有没有插入另一笔的数据，可以判断是否交织。最后一行同时发生了这两件事。无论采用哪种组合，A0 都必须排在 A1 前面。
 
 ---
 
 ## 11. Ordering
 
-### 11.1 "返回顺序"不等于"内存可见顺序"
+### 11.1 写响应与数据可见性
 
-收到 response，只说明接口协议已经走到规定的完成点；它不一定表示系统中所有处理器或设备已经看到这次写入。
-
-AXI ordering model 还涉及：
-
-- Memory location 与 Peripheral region。
-- 事务何时被观察。
-- Bufferable 属性。
-- endpoint 前是否可以提前响应。
-
-初学阶段先掌握接口级规则：
-
-1. 同 ID 响应按请求顺序返回。
-2. 不同 ID 可能乱序。
-3. 读写之间没有天然顺序保证。
-4. 需要强顺序时，不要仅靠"我先发了"。
-
-因此，"先发请求"不等于"所有地方都先看到结果"。需要强顺序时，要等待响应或使用系统规定的 barrier/同步机制。
+某些允许缓冲的写事务可以由中间组件提前响应。发起方已经接收 B，数据却可能还在写缓冲区里。此时响应方要继续满足协议对顺序和可观察性的要求。分析另一处理器何时能看见这个值，还要结合目标地址的存储属性和系统同步规则。
 
 ### 11.2 Peripheral region 为什么更敏感
 
-外设寄存器访问可能有副作用，例如：
-
-- 写 command 启动操作。
-- 读 status 清中断。
-- 访问一个地址影响另一个地址。
-
-因此对外设访问的排序要求通常比普通内存更严格。
+例如先写配置寄存器，再写命令寄存器启动传输。如果命令先到，硬件可能用旧配置启动。分析这类访问时，要同时看地址区域的存储属性、请求顺序和设备对启动条件的规定。
 
 ---
 
 ## 12. Exclusive Access
 
-Exclusive access 用于实现 read-modify-write，而不是长时间锁住总线。
+假设两个处理器都想给同一个计数器加一。两边同时读到 7，又都写回 8，就会少算一次。独占读写允许发起方发现“从上次读到现在，独占条件已经失效”。
 
-概念流程：
+1. 先发独占读。支持独占监测且成功建立记录时，返回 `EXOKAY`。
+2. 发起方根据读到的值计算新结果。另一方在此期间仍能访问该位置。
+3. 向支持独占的目标发出匹配的独占写。条件仍成立，写入并返回 `EXOKAY`。条件失效，目标不更新，返回 `OKAY`，发起方可以重新读、计算和尝试写入。
 
-```text
-1. Exclusive Read：读取位置，并让系统 monitor 记录地址/ID
-2. 其他访问可能改变该位置
-3. Exclusive Write：只有 monitor 条件仍成立才真正写入
-```
-
-响应：
-
-- exclusive read 成功接受通常返回 `EXOKAY`。
-- exclusive write 成功更新返回 `EXOKAY`。
-- exclusive write 失败、不更新目标，返回 `OKAY`。
-
-Master 看到 `OKAY` 不能把它当协议错误，而应理解为"条件写失败，需要重试算法"。
+如果最初的独占读只得到 `OKAY`，就不能假定已经建立独占记录。不支持独占的目标可能把独占写当普通写处理，所以不能只凭一次写的 `OKAY` 断言存储内容没变。
 
 ### 12.1 常见限制
 
-Exclusive read/write 对必须保持关键属性匹配，例如 ID、地址、长度、大小、burst 类型等。具体实现还受 exclusive monitor 能力限制。
+一对独占读写要使用相同的 ID、地址、长度、单拍大小、突发类型和相应的访问属性。Arm IHI 0022H 的 A7.2.4 还要求独占突发不超过 16 拍，总字节数是 2 的幂，最大 128 字节，起始地址按总字节数对齐。
+
+例如每拍 4 字节、连续 4 拍的独占访问，总长 16 字节。`0x1010` 满足对齐条件，`0x1004` 虽然按单拍大小对齐，却不满足整笔独占访问的要求。
 
 ---
 
@@ -895,12 +613,12 @@ Exclusive read/write 对必须保持关键属性匹配，例如 ID、地址、�
 
 ### 13.5 `AxUSER/xUSER`
 
-用户自定义 sideband。只有系统双方明确约定含义时才有意义，通用 VIP 不应擅自解释。
+这组旁带信号供系统自定义。比如项目约定用某几位记录请求来源，检查器也要按这份接口约定来解释它们。
 
 ---
 
-## 参考资料
+## 查阅规范
 
-- Arm, *Introduction to AMBA AXI4*, 102202 Issue 01, 2020。
-- Arm, *AMBA AXI and ACE Protocol Specification*, ARM IHI 0022H, Part A, 2020。
-- Arm, *AMBA AXI Protocol Specification*, ARM IHI 0022 Issue L, 2025（用于通用架构与新版边界对照）。
+Arm [AMBA AXI and ACE Protocol Specification，IHI 0022H](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/IHI0022H_amba_axi_protocol_spec.pdf) 的 Part A 规定了 AXI4 的接口行为。A2 列出各通道的信号，A4 说明事务属性。另见 [Arm 协议文档入口](https://developer.arm.com/documentation/ihi0022)。
+
+[Arm IHI 0022H](https://developer.arm.com/documentation/ihi0022/h) 的 A3.2～A3.4 可对照握手依赖、地址计算和数据字节位置，A5～A7 分别查事务标识、顺序模型和独占访问。单拍寄存器接口见 [AXI4-Lite 学习笔记](axi-lite学习笔记.md)。

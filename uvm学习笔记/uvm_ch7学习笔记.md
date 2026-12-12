@@ -1,107 +1,41 @@
-# UVM实战 第 7 章学习笔记：UVM 中的寄存器模型
-
-寄存器模型记录寄存器地址、字段位置和访问属性。前门访问通过总线读写 DUT，后门访问可以按 HDL 路径访问设计内部的寄存器。模型另外保存期望值和镜像值，供更新和检查使用。
-
----
-
-## 7.0 本章定位
-RAL 是 Register Abstraction Layer 的缩写。测试用寄存器名和字段名发起操作，adapter 负责转换成具体总线的事务。
-
-| 章节 | 核心问题 |
-|------|----------|
-| 7.1 | 为什么需要寄存器模型，基本对象是什么 |
-| 7.2 | 如何建立并接入最小寄存器模型 |
-| 7.3 | 前门访问和后门访问如何实现 |
-| 7.4 | 层次、多字段、多地址和 memory 如何建模 |
-| 7.5 | desired value 与 mirrored value 如何变化 |
-| 7.6 | UVM 内建寄存器测试 sequence 如何使用 |
-| 7.7 | predictor、predict、randomize 和宽度扩展 |
-| 7.8 | 如何查找 root block 和按地址查寄存器 |
-寄存器模型解决四类问题：
-1. 用统一 API 访问不同总线上的寄存器。
-2. 自动维护地址、字段、访问属性和复位值。
-3. 支持前门与后门两条访问路径。
-4. 保存镜像状态并提供自动检查 sequence。
-### 寄存器模型的组成
-- `uvm_reg_field` 描述某几位。
-- `uvm_reg` 描述一个完整寄存器。
-- `uvm_reg_block` 把多个寄存器组织起来。
-- `uvm_reg_map` 保存地址以及前门访问方式。
-- adapter 把通用寄存器操作翻译成项目总线 transaction。
-始终区分三个值：DUT 真实值、desired value 和 mirrored value。`get/set` 只操作模型，`read/write/mirror` 才可能访问 DUT。
-完整结构：
-```text
-test / virtual sequence / reference model
-                    |
-                    v
-             uvm_reg_block
-                    |
-             uvm_reg / field
-                    |
-                 reg_map
-                    |
-             uvm_reg_adapter
-                    |
-              bus sequencer
-                    |
-               bus driver
-                    |
-                   DUT
-```
-后门路径绕过 bus driver：
-```text
-uvm_reg
-   |
-HDL path
-   |
-DPI/VPI
-   |
-DUT internal signal
-```
-
----
+# UVM实战 第7章 UVM中的寄存器模型
 
 ## 7.1 寄存器模型简介
-### 7.1.1 带寄存器配置总线的 DUT
-典型 DUT 同时包含：
-- 数据输入/输出接口。
-- APB、AXI-Lite、I2C 或自定义寄存器配置总线。
-- 控制寄存器。
-- 状态寄存器。
-- 计数器。
-- 内部 memory。
-例如 `invert` 寄存器控制数据是否按位取反：
+
+### 7.1.1 带寄存器配置总线的DUT
+
+教材给 `invert` 分配的地址是 `16'h0009`，总线一次传 16 位，实际起作用的只有最低位。
+
 ```text
 invert = 0：输出原数据
 invert = 1：输出取反数据
 ```
-没有寄存器模型时，测试必须直接构造总线 transaction：
+
+先沿用第 6 章的写法，在 sequence 中组装一笔总线写请求。
+
 ```systemverilog
+// 总线 sequence 的 body 中
 bus_transaction tr;
 tr = bus_transaction::type_id::create("tr");
+start_item(tr);
 tr.addr    = 16'h0009;
 tr.bus_op  = BUS_WRITE;
 tr.wr_data = 16'h0001;
-tr.start(...);                         // 概念写法
+finish_item(tr);
 ```
-问题是测试代码知道太多底层细节：
-- 物理地址。
-- 总线 transaction 类型。
-- 读写操作编码。
-- 字节使能。
-- 大小端。
-- 返回数据位置。
-使用寄存器模型后：
+
+假如地址从 9 改成 11，所有直接写地址的 sequence 都要核对一遍。把这个地址放进寄存器模型的 map，调用点就只剩下寄存器名、写入值和访问路径。
+
 ```systemverilog
-// 不再手写物理地址和 bus item；RAL 会根据 map 发起前门总线写。
+// map 中已经登记了 invert 的地址。
 rm.invert.write(status, 16'h1, UVM_FRONTDOOR);
 ```
-测试只表达“向 invert 写 1”。
 
 ---
 
 ### 7.1.2 需要寄存器模型才能做的事情
-寄存器模型带来的主要能力：
+
+单独写一个 `invert`，看起来只省了几行代码。等到测试要检查一整组寄存器的复位值，再把同一组测试换到另一条总线上跑，模型中保存的信息就能反复用上。
 
 | 能力 | 说明 |
 |------|------|
@@ -114,18 +48,15 @@ rm.invert.write(status, 16'h1, UVM_FRONTDOOR);
 | 状态镜像 | 保存 desired/mirrored value |
 | 批量操作 | block 级 reset、mirror、update |
 | 自动测试 | 复位值、位翻转、前后门一致性检查 |
-参考模型直接操作总线寄存器时，代码里容易出现以下依赖。
-- 依赖全局变量。
-- 保存 bus sequencer 句柄并自行启动读 sequence。
-- 在多个组件中重复地址常量。
-- 参考模型与具体总线 transaction 强耦合。
+
+参考模型也需要知道 `invert` 的状态。每处理一个字节都到总线上读一次会额外产生流量。若能在配置写成功后更新模型里的记录，参考模型就可以直接使用这个值。到了 7.7 节还会遇到另一种情况，软件也能改这个寄存器，验证平台需要从总线监测结果中跟踪变化。
 
 ---
 
 ### 7.1.3 寄存器模型中的基本概念
-**`uvm_reg_field`**
-最小建模单位，表示一个寄存器中的字段。
-例如状态寄存器：
+
+先看一个状态寄存器。软件读一次就能拿到下面这些位，验证时却常常只关心其中一个，比如“队列满的时候 overflow 会不会置位”。
+
 ```text
 bit 0  empty
 bit 1  full
@@ -133,32 +64,15 @@ bit 2  overflow
 bit 3  underflow
 bit 15:4 reserved
 ```
-前四项是 field，reserved 区域通常不必建成有业务含义的 field。
-**`uvm_reg`**
-表示一个完整寄存器。
-一个 `uvm_reg` 至少包含一个 `uvm_reg_field`。
-它定义：
-- 寄存器总位宽。
-- 覆盖率选项。
-- 字段布局。
-- HDL 路径片段。
-- desired/mirrored value 操作。
-**`uvm_reg_block`**
-寄存器容器，可包含：
-- 多个 `uvm_reg`。
-- 多个 `uvm_mem`。
-- 多个子 `uvm_reg_block`。
-- 一个或多个 `uvm_reg_map`。
-一个完整寄存器模型至少有一个 root `uvm_reg_block`。
-**`uvm_reg_map`**
-保存寄存器的地址映射和总线属性。
-它负责：
-- 将 block 内偏移转换为物理地址。
-- 保存总线字节宽度。
-- 保存大小端。
-- 关联 bus sequencer 和 adapter。
-- 发起前门读写 sequence。
-**其他关键对象**
+
+`uvm_reg_field` 描述一个字段。把 `full` 建成宽 1 位、起点为 bit 1 的字段，就可以按名字访问它。`empty`、`overflow` 和 `underflow` 也各是一项，剩下的保留位按设计规格处理。
+
+四个字段合起来属于同一个 16 位的 `uvm_reg`。访问这个寄存器时，模型要知道各字段的位置和访问属性。比如有些标志位写 1 才会清零，下一节就会用到这种区别。
+
+再把状态寄存器、`invert` 和其他相关寄存器放进 `uvm_reg_block`。一个 block 可以包含子 block 和存储器。要让软件通过总线找到它们，还需要一张地址表 `uvm_reg_map`，记录基地址、偏移、总线宽度和大小端。一套寄存器从两个总线接口访问时，可以有两张不同的 map。
+
+后面还会用到下面几个对象。
+
 | 对象 | 作用 |
 |------|------|
 | `uvm_reg_adapter` | `uvm_reg_bus_op` 与用户 bus item 互转 |
@@ -169,8 +83,11 @@ bit 15:4 reserved
 ---
 
 ## 7.2 简单的寄存器模型
+
 ### 7.2.1 只有一个寄存器的寄存器模型
-**定义寄存器类**
+
+先看 `invert` 这个寄存器怎么建。总线上一次读写 16 位，控制取反的开关却只占 1 位，所以这两个宽度要填在不同的地方。
+
 ```systemverilog
 class reg_invert extends uvm_reg;
     `uvm_object_utils(reg_invert)
@@ -196,9 +113,13 @@ class reg_invert extends uvm_reg;
     endfunction
 endclass
 ```
-注意：`uvm_reg::build()` 不会像 component 的 `build_phase()` 那样自动调用。
-必须由上层 block 手工调用。
-**`uvm_reg_field::configure` 九个参数**
+
+`reg_invert` 表示总线上一个 16 位寄存器，里面的 `reg_data` 字段只占 bit 0。教材例程将 volatile 设为 1，表示允许值在模型控制之外变化。实际建模时，应按硬件能否自行更新该字段决定这个标志。
+
+寄存器对象没有组件的自动 phase 调度。创建对象后，还需要在上层 block 中显式调用这里定义的 `build()` 来创建字段。
+
+**字段配置的九个参数**
+
 | 参数 | 含义 | 常见错误 |
 |------|------|----------|
 | parent | 所属寄存器 | 写成 block 句柄 |
@@ -210,7 +131,9 @@ endclass
 | has_reset | 复位值是否有效 | 未知复位值仍写 1 |
 | is_rand | 是否可随机化 | 忽略 access 对它的限制 |
 | individually_accessible | 是否可单独访问 | 与总线 byte enable 不匹配 |
+
 **常见存取属性**
+
 | 属性 | 写行为 | 读行为 |
 |------|--------|--------|
 | `RO` | 写无影响 | 正常读 |
@@ -222,15 +145,12 @@ endclass
 | `W1C` | 写 1 清零，写 0 无影响 | 正常读 |
 | `W1S` | 写 1 置位，写 0 无影响 | 正常读 |
 | `W1T` | 写 1 翻转，写 0 无影响 | 正常读 |
-| `W0C` | 写 0 清零，写 1 无影响 | 正常读 |
-| `W0S` | 写 0 置位，写 1 无影响 | 正常读 |
-| `W0T` | 写 0 翻转，写 1 无影响 | 正常读 |
-| `WO` | 正常写 | 读报错或无效 |
-| `W1` | 复位后仅第一次写有效 | 正常读 |
-| `WO1` | 复位后仅第一次写有效 | 读报错或无效 |
-UVM 还组合定义了 `WRC`、`WRS`、`WSRC`、`WCRS`、`W1SRC`、`W1CRS`、`W0SRC`、`W0CRS`、`WOC`、`WOS` 等属性。
-建模属性必须与 RTL 的真实副作用一致，否则 mirror 和内建 sequence 会产生误报。
-**定义 block**
+| `WO` | 正常写 | 没有可用的读回值 |
+
+拿一个初值为 `4'b1011` 的错误标志举例。若访问属性是 W1C，写入 `4'b0010`，只有第 1 位被清掉，结果是 `4'b1001`。同样的写操作若建模成 RW，模型会记成 `4'b0010`，下一次比较就会误报。
+
+**把 invert 加入地址表**
+
 ```systemverilog
 class reg_model extends uvm_reg_block;
     `uvm_object_utils(reg_model)
@@ -261,7 +181,9 @@ class reg_model extends uvm_reg_block;
     endfunction
 endclass
 ```
+
 **map 的地址含义**
+
 ```systemverilog
 // base_addr 是 map 基地址，n_bytes 是每个总线 beat 的字节数。
 // 最后两个参数决定大小端和地址按 byte/word 递增。
@@ -274,24 +196,27 @@ create_map("default_map", base_addr, n_bytes, endian, byte_addressing);
 | `n_bytes` | 每个总线 beat 的字节数 |
 | `endian` | 大端或小端 |
 | `byte_addressing` | 地址步进按 byte 还是按 bus word |
-地址错误通常来自：
-- 把字节地址当成字地址。
-- `n_bytes` 配错。
-- 大小端配错。
-- 子 block offset 重复。
-- map offset 与 RTL 地址译码不一致。
+
+这个 map 的 `n_bytes=2`，最后一个参数为 0，地址按总线字递增。地址 9 和地址 10 相差一个 16 位字。如果设计按字节编址，同样两个相邻的 16 位寄存器通常相差两个字节地址。看波形时，要先确定总线信号使用的是哪种单位。
 
 ---
 
 ### 7.2.2 将寄存器模型集成到验证平台中
-**创建并锁定模型**
+
+把寄存器模型和适配器放在 test 里创建。下面先看 test 怎样使用 `my_adapter`，下一段再展开它的定义。代码合在一个包里编译时，`my_adapter` 和 `my_env` 的定义要排在 `base_test` 前面。
+
 ```systemverilog
 class base_test extends uvm_test;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(base_test)
     reg_model  rm;
     my_adapter adapter;
+    my_env env;
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
+        env = my_env::type_id::create("env", this);
         rm = reg_model::type_id::create("rm");
         // root block 的父 block 为 null。
         // 第二个参数设置根 HDL path；暂不后门访问时可为空。
@@ -303,27 +228,23 @@ class base_test extends uvm_test;
         rm.reset();
         adapter = my_adapter::type_id::create("adapter");
     endfunction
+    extern virtual function void connect_phase(uvm_phase phase);
 endclass
 ```
-推荐顺序：
-```text
-create
-  -> configure
-  -> build
-  -> lock_model
-  -> reset
-  -> set_sequencer / predictor connection
-```
-`lock_model()` 之后不应再添加寄存器、字段或 map。
+
+先建立模型层次和地址表，再在根 block 调用 `lock_model()`。`rm.reset()` 让模型恢复记录的复位值，DUT 的复位信号仍要由平台另外驱动。
+
 **adapter 的职责**
-寄存器层使用标准的 `uvm_reg_bus_op` 描述一次总线操作。
-用户 driver 接受项目自定义的 `bus_transaction`。
-adapter 在两者之间转换：
+
+模型只知道“将 1 写到地址 9”，driver 要接收的却是有 `bus_op`、`wr_data` 等字段的 `bus_transaction`。适配器负责在两种表示之间转换。
+
 ```text
 uvm_reg_bus_op  --reg2bus--> bus_transaction
 uvm_reg_bus_op  <--bus2reg-- bus_transaction
 ```
-定义 adapter：
+
+以一次读操作为例，发出时需要地址和方向，读完后要把返回的数据和错误标志再交给寄存器模型。
+
 ```systemverilog
 class my_adapter extends uvm_reg_adapter;
     `uvm_object_utils(my_adapter)
@@ -366,13 +287,11 @@ class my_adapter extends uvm_reg_adapter;
     endfunction
 endclass
 ```
-adapter 常见错误：
-- `bus2reg()` 忘记设置 `rw.status`。
-- 读操作把 `wr_data` 填回 `rw.data`。
-- `reg2bus()` 忽略 byte enable。
-- 地址单位转换错误。
-- `provides_responses` 与 driver 行为不一致。
+
+如果总线波形里读到的是 1，测试里拿到的却一直是 0，可以先看 `bus2reg` 取的是 `rd_data` 还是 `wr_data`。再看 `rw.status`，失败的访问要能从这个字段看出来。若总线支持按字节写，还要让 `reg2bus` 传递字节使能。
+
 **绑定 sequencer**
+
 ```systemverilog
 function void base_test::connect_phase(uvm_phase phase);
     super.connect_phase(phase);
@@ -383,16 +302,18 @@ function void base_test::connect_phase(uvm_phase phase);
         env.bus_agt.sqr,
         adapter
     );
+    rm.default_map.set_auto_predict(1); // 本例所有读写都通过 RAL 发起
 endfunction
 ```
-从此以后，寄存器模型的前门访问知道：
-1. 在哪个 sequencer 上发 bus item。
-2. 用哪个 adapter 转换 transaction。
+
+这次写操作会由 `env.bus_agt.sqr` 发出。这里还开启了自动预测，访问成功后模型会根据操作结果更新自己的记录。
 
 ---
 
 ### 7.2.3 在验证平台中使用寄存器模型
+
 **读取寄存器**
+
 ```systemverilog
 uvm_status_e   status;
 uvm_reg_data_t value;
@@ -404,7 +325,9 @@ rm.invert.read(
 if (status != UVM_IS_OK)
     `uvm_error("REG", "invert read failed")
 ```
+
 **写入寄存器**
+
 ```systemverilog
 rm.invert.write(
     status,
@@ -414,7 +337,8 @@ rm.invert.write(
 if (status != UVM_IS_OK)
     `uvm_error("REG", "invert write failed")
 ```
-常用参数：
+
+读写时还可以指定地址表和父序列。
 
 | 参数 | 含义 |
 |------|------|
@@ -423,9 +347,14 @@ if (status != UVM_IS_OK)
 | `path` | `UVM_FRONTDOOR`、`UVM_BACKDOOR` 或默认路径 |
 | `map` | 指定使用哪个地址 map |
 | `parent` | 父 sequence，用于 sequence 路由和层次 |
-在 virtual sequence 中使用：
+
+例如在 virtual sequence 中，假设 `p_sequencer.p_rm` 已指向刚才创建的模型，写操作就可以把当前序列作为 `parent` 传入。
+
 ```systemverilog
 class cfg_vseq extends uvm_sequence;
+    function new(string name = "cfg_vseq");
+        super.new(name);
+    endfunction
     `uvm_object_utils(cfg_vseq)
     `uvm_declare_p_sequencer(my_virtual_sequencer)
     virtual task body();
@@ -437,17 +366,22 @@ class cfg_vseq extends uvm_sequence;
             p_sequencer.p_rm.default_map,
             this                              // 当前 sequence 作为 parent
         );
+        if (status != UVM_IS_OK)
+            `uvm_fatal("REG", "invert write failed")
     endtask
 endclass
 ```
-寄存器 API 与当前 sequence 的 REQ 类型无关。
-普通数据 sequence 中也可以执行寄存器访问，但系统级配置通常放在 virtual sequence 中更清晰。
+
+这里 `provides_responses=0`，driver 要在 `item_done()` 之前把读数据和状态填回原请求。比如写入 1 后，先读回寄存器，再送一个 `8'h3C`。读回值为 1 只能说明配置通路正常，收到 `8'hC3` 才说明数据通路真的使用了这个配置。
 
 ---
 
 ## 7.3 后门访问与前门访问
-### 7.3.1 UVM 中前门访问的实现
+
+### 7.3.1 UVM中前门访问的实现
+
 前门访问通过 DUT 对外暴露的真实寄存器总线完成。
+
 ```text
 reg.read/write
       |
@@ -461,49 +395,37 @@ bus driver
       |
 DUT bus pins
 ```
-读操作完整流程：
-1. 用户调用 `reg.read()`。
-2. 寄存器模型根据 map 计算地址。
-3. 生成标准寄存器操作描述。
-4. `adapter.reg2bus()` 生成 bus request。
-5. request 通过 bus sequencer 交给 driver。
-6. driver 驱动总线并取得读数据。
-7. driver 完成 item 或返回 response。
-8. `adapter.bus2reg()` 把读数据写回寄存器操作。
-9. `read()` 返回数据和 status。
-10. 模型按预测策略更新 desired/mirrored value。
-**`provides_responses`**
-若 driver 直接修改 req 并 `item_done()`：
-```systemverilog
-adapter.provides_responses = 0;
-```
-若 driver 创建独立 rsp：
-```systemverilog
-adapter.provides_responses = 1;
-```
-driver 示例：
+
+沿着这条路径读 `invert`，map 先找到地址 9，适配器把读操作交给总线 agent。等 driver 在总线上取到数据，`bus2reg` 再把读回值和状态交给调用 `read` 的测试。这里有个容易漏掉的约定，driver 把数据填到哪个对象里？
+
+| driver 怎样交回读数据 | 适配器中的设置 |
+|---|---|
+| 把结果填回原请求，再调用 `item_done()` | `provides_responses = 0` |
+| 创建独立响应，用 `item_done(rsp)` 或 `put_response(rsp)` 返回 | `provides_responses = 1` |
+
+下面改用第二种约定。`bus2reg` 需要通过响应知道读的是哪个地址，所以除了用 `set_id_info` 保留 ID，还要复制地址和操作类型。
+
 ```systemverilog
 seq_item_port.get_next_item(req);
 drive_bus(req);
 rsp = bus_transaction::type_id::create("rsp");
-rsp.set_id_info(req);                    // 保留 response 路由信息
+rsp.addr   = req.addr;
+rsp.bus_op = req.bus_op;
+rsp.wr_data = req.wr_data;
+rsp.set_id_info(req);
 rsp.rd_data = sampled_data;
 rsp.error   = sampled_error;
 seq_item_port.item_done(rsp);
 ```
-若该配置与 driver 不一致，寄存器模型可能从错误对象中取读数据。
-**前门访问优缺点**
-| 优点 | 缺点 |
-|------|------|
-| 验证真实总线协议 | 仿真速度慢 |
-| 验证地址译码 | 初始化大量寄存器耗时 |
-| 验证权限和副作用 | 调试路径较长 |
-| 最接近软件访问方式 | 依赖 bus agent 正常工作 |
+
+如果适配器配置为等待独立响应，driver 却只改了原请求并调用 `item_done()`，前门读就可能一直等下去。反过来，适配器只读原请求，也拿不到独立响应里的数据。
 
 ---
 
 ### 7.3.2 后门访问操作的定义
+
 后门访问绕过寄存器总线，直接读写 DUT 内部变量。
+
 ```text
 reg.peek/poke 或 read/write(UVM_BACKDOOR)
                      |
@@ -511,101 +433,50 @@ reg.peek/poke 或 read/write(UVM_BACKDOOR)
                      |
                  DUT signal
 ```
-适合场景：
-- 快速初始化大量寄存器。
-- 读取只读计数器的内部值。
-- 设置难以通过前门到达的状态。
-- 验证前门访问结果。
-- 故障注入。
-风险：
-- 绕过总线，不能证明 bus 访问正确。
-- deposit 可能不等价于硬件真实写行为。
-- HDL 层次变化会使路径失效。
-- 优化、加密或门级网表可能隐藏对象。
-- W1C、RC 等副作用需要模型正确处理。
+
+比如软件通过总线写了 `invert=1`。这时从后门观察 `top_tb.dut.invert`，就能直接检查地址 9 的写操作有没有落到预期的存储位。反过来，为了快速准备一个不容易出现的计数器值，也可以先从后门写进去，再通过总线读回来。
+
+后门写不经过地址译码，也不产生总线握手。要检查译码、权限或时序，仍然要安排相应的前门操作。
 
 ---
 
-### 7.3.3 使用 interface 进行后门访问操作
-一种广义后门方案是在 interface 中直接层次引用 DUT：
+### 7.3.3 使用interface进行后门访问操作
+
+教材把 DUT 扩展为带 32 位计数器的版本。调试时如果想直接看计数器当前值，可以把读取动作放在一个专门的 interface 中。假设 RTL 把它拆成了高低两个 16 位信号。
+
 ```systemverilog
-interface dut_backdoor_if;
-    task poke_counter(bit [31:0] value);
-        top_tb.dut.counter = value;
-    endtask
-    task peek_counter(output bit [31:0] value);
-        value = top_tb.dut.counter;
-    endtask
+interface counter_probe;
+    function automatic logic [31:0] read_count();
+        return {top_tb.dut.counter_high, top_tb.dut.counter_low};
+    endfunction
 endinterface
 ```
-通过 virtual interface 传给验证平台：
+
+在顶层例化这个 interface，再把它的虚接口交给需要读数的组件。这样层次路径只出现在探针里。要让 `rm.counter.peek` 也能使用这条路径，还需要把它接入 RAL 的后门实现，或采用下节的字符串路径。
+
+### 7.3.4 UVM中后门访问操作的实现：DPI+VPI
+
+UVM 自带的 HDL 后门通过 DPI 调用外部代码，再通过 VPI 按层次名访问设计对象。比如顶层实例的名字是 `u_dut`，却把路径写成了模块类型名 `dut`，前门读写依然正常，后门查找却会失败。
+
 ```systemverilog
-virtual dut_backdoor_if bd_vif;
-if (!uvm_config_db #(virtual dut_backdoor_if)::get(
-        this, "", "bd_vif", bd_vif))
-    `uvm_fatal("BD", "backdoor interface not found")
+if (!uvm_hdl_check_path("top_tb.dut.invert"))
+    `uvm_error("HDL", "cannot find invert in top_tb.dut")
 ```
-优点：
-- 逻辑直观。
-- 可封装特殊读写语义。
-- 不依赖完整 RAL 模型。
-缺点：
-- 每个寄存器可能都要单独写任务。
-- HDL 路径硬编码在 interface 中。
-- 可移植性和可扩展性较差。
-- 难以自动遍历整个寄存器模型。
 
----
+路径写对仍找不到时，检查仿真器优化后是否保留了这个对象，以及仿真时是否开放了相应的读写权限。
 
-### 7.3.4 UVM 中后门访问操作的实现：DPI + VPI
-UVM 使用 DPI 把 SystemVerilog 调用连接到 C/C++，再使用 VPI 访问 HDL 对象。
-概念链路：
-```text
-SystemVerilog RAL
-       |
-    DPI-C
-       |
-uvm_hdl_read / uvm_hdl_deposit
-       |
-      VPI
-       |
-DUT hierarchical object
-```
-常见 VPI 操作：
-```c
-vpi_get_value(obj, p_value);
-vpi_put_value(obj, p_value, p_time, flags);
-```
-SystemVerilog 侧接口可理解为：
-```systemverilog
-import "DPI-C" context function int uvm_hdl_read(
-    string path,
-    output uvm_hdl_data_t value
-);
-import "DPI-C" context function int uvm_hdl_deposit(
-    string path,
-    uvm_hdl_data_t value
-);
-```
-核心价值是把 HDL 层次路径变成字符串：
-```systemverilog
-uvm_hdl_read("top_tb.dut.counter", value);
-```
-字符串可以：
-- 存储在寄存器模型中。
-- 按 block/field 组合。
-- 作为参数传递。
-- 自动遍历和检查。
+### 7.3.5 UVM中后门访问操作接口
 
----
-
-### 7.3.5 UVM 中后门访问操作接口
 **为寄存器设置 HDL path**
-block 设置根路径：
+
+回到 7.2 节，把根 block 创建时的空路径换成真实的实例路径。
+
 ```systemverilog
 rm.configure(null, "top_tb.dut");
 ```
-寄存器添加 path slice：
+
+假设 DUT 中的 `invert` 是 1 位信号。在 `reg_model::build` 里给寄存器补上相对于根路径的片段。
+
 ```systemverilog
 invert.add_hdl_path_slice(
     "invert",     // 相对于 block 根路径的 RTL 对象名
@@ -613,28 +484,36 @@ invert.add_hdl_path_slice(
     1              // slice 宽度
 );
 ```
-若一个逻辑寄存器由多个 RTL 变量拼成：
+
+这样最终路径就是 `top_tb.dut.invert`。前面那个分开存放高低半字的计数器，则要登记两条路径。
+
 ```systemverilog
 counter.add_hdl_path_slice("counter_low",  0, 16);
 counter.add_hdl_path_slice("counter_high", 16, 16);
 ```
-最终模型值：
+
+两个偏移量 0 和 16 决定了读回来时的拼接位置。
+
 ```text
 counter[15:0]  <- counter_low
 counter[31:16] <- counter_high
 ```
+
 **`read/write` 的后门模式**
+
 ```systemverilog
 rm.counter.read(status, value, UVM_BACKDOOR);
 rm.counter.write(status, 32'h1234, UVM_BACKDOOR);
 ```
+
 这类操作仍按寄存器访问策略处理模型状态和字段语义。
+
 **`peek/poke`**
+
 ```systemverilog
 rm.counter.peek(status, value);
 rm.counter.poke(status, 32'h1fffd);
 ```
-概念区别：
 
 | API | 访问方式 | 是否强调寄存器语义 |
 |-----|----------|--------------------|
@@ -642,20 +521,25 @@ rm.counter.poke(status, 32'h1fffd);
 | `write(..., UVM_BACKDOOR)` | 后门 | 是，按 write 语义处理 |
 | `peek()` | 后门 | 直接观察当前值 |
 | `poke()` | 后门 | 直接 deposit 指定值 |
-`poke()` 可以修改 RO 字段，因为它不是软件可见总线写操作。
-使用后应根据测试目标确认这是否是期望行为。
+
+例如读清零的状态位，`peek` 适合观察它当前是否置位，后门 `read` 会尝试按读清零策略更新状态。`poke` 可以直接改变可写入的 HDL 存储对象，即使它在软件视角下是 RO。下一拍如果 RTL 又给它赋值，刚写入的值仍可能变化。
 
 ---
 
 ## 7.4 复杂的寄存器模型
+
 ### 7.4.1 层次化的寄存器模型
-大型 DUT 通常按子模块划分地址空间：
+
+一颗芯片里可能已经有全局控制、缓存和 MAC 三套寄存器模型。假设它们各自占用下面的一段地址。
+
 ```text
 global block : 0x0000 - 0x0fff
 buffer block : 0x1000 - 0x1fff
 mac block    : 0x2000 - 0x2fff
 ```
-顶层模型只组合子 block：
+
+子模型继续使用原来的局部地址。顶层创建它们，再用 `add_submap` 指明各自的起始地址。
+
 ```systemverilog
 class chip_reg_model extends uvm_reg_block;
     `uvm_object_utils(chip_reg_model)
@@ -672,125 +556,71 @@ class chip_reg_model extends uvm_reg_block;
         global_blk = global_block::type_id::create("global_blk");
         global_blk.configure(this, "global");
         global_blk.build();
-        global_blk.lock_model();
         default_map.add_submap(global_blk.default_map, 'h0000);
         buffer_blk = buffer_block::type_id::create("buffer_blk");
         buffer_blk.configure(this, "buffer");
         buffer_blk.build();
-        buffer_blk.lock_model();
         default_map.add_submap(buffer_blk.default_map, 'h1000);
         mac_blk = mac_block::type_id::create("mac_blk");
         mac_blk.configure(this, "mac");
         mac_blk.build();
-        mac_blk.lock_model();
         default_map.add_submap(mac_blk.default_map, 'h2000);
     endfunction
 endclass
 ```
-关键步骤：
-1. 创建子 block。
-2. `configure(parent, hdl_path)`。
-3. 调用子 block 的 `build()`。
-4. 锁定子模型。
-5. 用 `add_submap()` 加入父 map。
-子 block 内寄存器只写局部偏移。
-父 map 负责叠加子 block 基地址。
-例如 buffer block 内偏移 `0x3` 的物理地址为 `0x1003`。
 
----
-
-### 7.4.2 `reg_file` 的作用
-`uvm_reg_file` 提供逻辑层次分组。
-它适合：
-- 多通道具有相同寄存器集合。
-- 硬件存在寄存器文件概念。
-- 希望层次名表达业务归属。
-概念层次：
-```text
-reg_block
-   |
-reg_file[channel0]
-   |-- control
-   |-- status
-   `-- counter
-```
-寄存器配置时传入所属 reg_file：
-```systemverilog
-ctrl.configure(
-    this,             // parent block
-    channel_rf,       // parent reg_file
-    "ctrl"             // HDL path
-);
-```
-`reg_file` 主要影响逻辑组织与层次，不等同于独立 address map。
+例如缓存模块里一个偏移为 `0x3` 的寄存器，接到顶层后，在这里相同的地址单位下，它的地址就是 `0x1000 + 0x3 = 0x1003`。换到下一个项目，若缓存模块被移到 `0x3000`，只要改挂接处的基地址即可。全部子 map 加入后，再对根 block 调用 `lock_model()`，它会递归锁定子 block。
 
 ---
 
 ### 7.4.3 多个域的寄存器
-一个寄存器通常包含多个 field：
-```systemverilog
-class status_reg extends uvm_reg;
-    `uvm_object_utils(status_reg)
-    rand uvm_reg_field enable;
-    rand uvm_reg_field mode;
-         uvm_reg_field error;
-    function new(string name = "status_reg");
-        super.new(name, 32, UVM_NO_COVERAGE);
-    endfunction
-    virtual function void build();
-        enable = uvm_reg_field::type_id::create("enable");
-        mode   = uvm_reg_field::type_id::create("mode");
-        error  = uvm_reg_field::type_id::create("error");
-        enable.configure(this, 1, 0, "RW", 0, 0, 1, 1, 0);
-        mode.configure  (this, 2, 1, "RW", 0, 0, 1, 1, 0);
-        error.configure (this, 1, 8, "W1C", 1, 0, 1, 0, 0);
-    endfunction
-endclass
+
+书里举了一个逻辑寄存器分布在三个 RTL 变量中的例子。最低 2 位是 fieldA，往上 3 位是 fieldB，再往上 4 位是 fieldC。先画位置，再填 `configure` 的宽度和最低位编号。
+
+```text
+ bit 15         9 8        5 4      2 1    0
+    +------------+----------+--------+------+
+    |  reserved  |  fieldC  | fieldB |fieldA|
+    +------------+----------+--------+------+
 ```
-必须检查：
-- field 不能重叠。
-- field 不能超出寄存器总宽度。
-- reset value 不能超出 field 宽度。
-- reserved 位读回值要符合设计约定。
-- volatile 应与硬件自更新行为一致。
-字段 API：
+
 ```systemverilog
-rm.status.enable.set(1);
-rm.status.mode.set(2);
-rm.status.update(status, UVM_FRONTDOOR);
+// three_field_reg::build，三个字段都是 uvm_reg_field 句柄
+fieldA = uvm_reg_field::type_id::create("fieldA");
+fieldB = uvm_reg_field::type_id::create("fieldB");
+fieldC = uvm_reg_field::type_id::create("fieldC");
+fieldA.configure(this, 2, 0, "RW", 0, 0, 1, 1, 0);
+fieldB.configure(this, 3, 2, "RW", 0, 0, 1, 1, 0);
+fieldC.configure(this, 4, 5, "RW", 0, 0, 1, 1, 0);
+add_hdl_path_slice("fieldA", 0, 2);
+add_hdl_path_slice("fieldB", 2, 3);
+add_hdl_path_slice("fieldC", 5, 4);
 ```
-字段更新往往会产生整个寄存器的读改写，应关注副作用字段。
+
+若 A=1、B=3、C=5，把它们放回相应位置，得到 `1 + (3 << 2) + (5 << 5) = 16'h00AD`。用这个图样检查前门读回值和三条 HDL 路径，比全部写 0 更容易看出字段错位。
 
 ---
 
 ### 7.4.4 多个地址的寄存器
-同一个逻辑寄存器可能通过多个地址访问。
-例如：
-- 普通读写地址。
-- set alias 地址。
-- clear alias 地址。
-- 不同 CPU 视图中的地址。
-- 多个 map 中不同偏移。
-可把同一 `uvm_reg` 加入不同 map：
-```systemverilog
-cpu_map.add_reg(ctrl, 'h100, "RW");
-dbg_map.add_reg(ctrl, 'h020, "RW");
-```
-访问时显式指定 map：
-```systemverilog
-ctrl.read(status, value, UVM_FRONTDOOR, cpu_map);
-ctrl.read(status, value, UVM_FRONTDOOR, dbg_map);
-```
-若寄存器位宽超过总线宽度，一个逻辑寄存器也可能占多个物理地址。
-map 会根据总线宽度、端序和地址步进拆分访问。
+
+32 位的 counter 放在 16 位总线上，一次前门读取要拆成两次物理访问。可以分别建两个 16 位寄存器，再由使用者移位拼接。也可以在模型中直接建立一个 32 位寄存器，把拆分交给 map。
+
+例如，采用 16 位字编址的大端 map，起始偏移为 `'h10`，值为 `32'h1234_5678`。低地址 `'h10` 对应高半字 `1234`，下一个字地址 `'h11` 对应低半字 `5678`。如果切换成字节编址，两次地址就要相差 2。
+
+还有一个独立的问题。读完高半字之后，硬件计数器可能发生进位。两次拼起来的读数能否当成同一时刻的值，取决于硬件有没有锁存快照，或规格有没有约定一致的读取步骤。
 
 ---
 
 ### 7.4.5 加入存储器
-`uvm_mem` 用于描述 memory：
+
+另看一块独立的缓冲存储器。它有 1024 个单元，每个单元宽 32 位。这里用字节编址的 32 位总线，首地址为 `0x400`。
+
 ```systemverilog
-class buffer_block extends uvm_reg_block;
-    `uvm_object_utils(buffer_block)
+class mem_block extends uvm_reg_block;
+    `uvm_object_utils(mem_block)
+    function new(string name = "mem_block");
+        super.new(name, UVM_NO_COVERAGE);
+    endfunction
     uvm_mem packet_mem;
     virtual function void build();
         default_map = create_map(
@@ -808,50 +638,42 @@ class buffer_block extends uvm_reg_block;
     endfunction
 endclass
 ```
-memory 操作需要 offset：
+
+`uvm_mem` 的读写参数里要给出单元下标。比如下标 10 对应的前门字节地址是 `0x400 + 10 × 4 = 0x428`。后两行使用后门，还需要配置可访问的 HDL 路径。
+
 ```systemverilog
 packet_mem.write(status, 10, 32'h1234_5678);
 packet_mem.read(status, 10, value);
 packet_mem.poke(status, 10, 32'hffff_0000);
 packet_mem.peek(status, 10, value);
 ```
-与寄存器不同：
-- `uvm_mem` 不为每个存储单元维护 desired value。
-- `uvm_mem` 不为每个存储单元维护 mirrored value。
-- 获取 memory 实际内容必须执行访问操作。
-- 大容量 memory 不宜逐单元建立寄存器对象。
+
+`uvm_mem` 不会为每个单元保留一份期望值和镜像值。要检查写入的数据，可以自己按下标记住写入值，等实际读取完成后再比对。
 
 ---
 
-## 7.5 寄存器模型对 DUT 的模拟
+## 7.5 寄存器模型对DUT的模拟
+
 ### 7.5.1 期望值与镜像值
-每个寄存器模型对象要区分三种值：
+
+向模型设置一个值以后，DUT 会马上跟着变吗？把下面三项分开看就清楚了。
 
 | 值 | 所在位置 | 含义 |
 |----|----------|------|
 | actual value | DUT | RTL 中当前真实值 |
 | desired value | RAL | 希望下一次 update 写入 DUT 的值 |
 | mirrored value | RAL | 模型认为 DUT 当前应该具有的值 |
-三者可能暂时不一致。
-例如初始状态：
-```text
-DUT actual = 0
-desired    = 0
-mirrored   = 0
-```
-调用 `set(1)` 后：
-```text
-DUT actual = 0
-desired    = 1
-mirrored   = 0
-```
-调用 `update()` 后：
-```text
-DUT actual = 1
-desired    = 1
-mirrored   = 1
-```
-API：
+
+下面假设 `invert` 是普通 RW 字段，DUT 和模型已分别复位，访问成功，map 已开启自动预测，期间没有其他写入。
+
+| 时刻 | DUT 实际值 | 模型期望值 | 模型镜像值 |
+|---|---|---|---|
+| 复位完成 | 0 | 0 | 0 |
+| 执行 `set(1)` | 0 | 1 | 0 |
+| `update` 前门写成功并完成预测 | 1 | 1 | 1 |
+
+停在第二行时，`get()` 已经能读到 1，`get_mirrored_value()` 仍然返回 0。此时看总线波形，还找不到任何写操作。
+
 ```systemverilog
 rm.invert.set(16'h1);                   // 只更新 desired
 desired = rm.invert.get();              // 读取 desired
@@ -859,13 +681,15 @@ mirror  = rm.invert.get_mirrored_value();
 rm.invert.update(status, UVM_FRONTDOOR);
 rm.invert.peek(status, actual);         // 后门读取 DUT actual
 ```
-`get()` 不访问 DUT。
-`get_mirrored_value()` 也不访问 DUT。
-两者都是 0 时间的模型查询。
+
+前两个查询只读取模型。最后的 `peek` 才会通过已经配置好的后门路径去看 DUT，也会把读回的值反映到模型里。
 
 ---
 
-### 7.5.2 常用操作对期望值和镜像值的影响
+### 7.5.2 常用操作及其对期望值和镜像值的影响
+
+下表以可预测的普通 RW 字段为例，前门访问完成后预测也已经生效。访问策略有副作用时，模型按相应策略计算新状态。例如 RC 读出的值可以是 1，读完以后镜像却应为 0。
+
 | 操作 | 是否访问 DUT | desired | mirrored |
 |------|--------------|---------|----------|
 | `get()` | 否 | 返回 | 不变 |
@@ -880,18 +704,25 @@ rm.invert.peek(status, actual);         // 后门读取 DUT actual
 | `predict(v)` | 否 | 设为预测值 | 设为预测值 |
 | `randomize()` | 否 | 设为随机值 | 不变 |
 | `reset()` | 否 | 设为模型 reset | 设为模型 reset |
+
 **`update()`**
+
 ```systemverilog
 rm.ctrl.set('h5);
 if (rm.ctrl.needs_update())
     rm.ctrl.update(status, UVM_FRONTDOOR);
 ```
-block 级 update：
+
+若这次改了好几个寄存器，也可以在 block 上调用一次 `update`。
+
 ```systemverilog
 rm.update(status, UVM_FRONTDOOR);
 ```
+
 它会递归检查 block 中需要更新的寄存器。
+
 **`mirror()`**
+
 ```systemverilog
 rm.status.mirror(
     status,
@@ -899,21 +730,19 @@ rm.status.mirror(
     UVM_FRONTDOOR
 );
 ```
-`UVM_NO_CHECK` 用于同步模型。
-`UVM_CHECK` 用于验证 DUT 与模型预测是否一致。
-**易失字段**
-volatile 字段可能由硬件自行改变。
-因此：
-- mirrored value 很快就可能过期。
-- 严格 mirror check 可能不适合任意时刻执行。
-- 应在协议定义的稳定采样点读取。
-- predictor 或参考模型需跟踪其变化规律。
+
+调用 `mirror` 时选 `UVM_CHECK`，模型会用读回的值核对先前的镜像。若只是想让模型跟上硬件当前的状态，可以选 `UVM_NO_CHECK`。
+
+以一个每拍都可能变化的计数器为例。总线从发出请求到取回数据已经过去几拍，旧镜像很可能已经过时。要检查计数值，可以先让计数器停在约定的状态，或者让参考模型按采样时刻计算应有的读数。
 
 ---
 
-## 7.6 寄存器模型中一些内建的 sequence
-### 7.6.1 检查后门访问中 HDL 路径的 sequence
+## 7.6 寄存器模型中一些内建的sequence
+
+### 7.6.1 检查后门访问中hdl路径的sequence
+
 `uvm_reg_mem_hdl_paths_seq` 检查已配置 HDL path 是否可访问。
+
 ```systemverilog
 uvm_reg_mem_hdl_paths_seq path_seq;
 path_seq = uvm_reg_mem_hdl_paths_seq::type_id::create("path_seq");
@@ -921,117 +750,97 @@ path_seq.model = rm;
 // 它依赖 model，不依赖总线 sequencer。
 path_seq.start(null);
 ```
-它会：
-- 遍历模型中的寄存器和 memory。
-- 尝试通过 HDL path 访问对象。
-- 对无法解析的路径报告错误。
-- 跳过没有配置 HDL path 的对象。
-应尽早运行，避免到大量后门测试时才发现路径错误。
+
+它逐项检查寄存器和存储器已经配置的路径。假设 RTL 把 `dut` 改名为 `u_dut`，这里就能发现旧路径已经失效。没填路径的对象不会因此自动得到一条可用的路径。
 
 ---
 
-### 7.6.2 检查默认值的 sequence
+### 7.6.2 检查默认值的sequence
+
 `uvm_reg_hw_reset_seq` 检查 DUT 复位值与模型声明是否一致。
+
 ```systemverilog
 uvm_reg_hw_reset_seq reset_seq;
 reset_seq = uvm_reg_hw_reset_seq::type_id::create("reset_seq");
 reset_seq.model = rm;
 reset_seq.start(null);
 ```
-测试前提：
-1. DUT 已真正完成硬件复位。
-2. map 已绑定 sequencer 和 adapter。
-3. 寄存器模型的 reset value 正确。
-4. 不稳定或副作用寄存器已排除。
-sequence 会按模型复位值准备镜像，再通过前门读取 DUT 并比较。
-排除所有内建寄存器测试：
-```systemverilog
-uvm_resource_db #(bit)::set(
-    {"REG::", rm.invert.get_full_name(), ".*"},
-    "NO_REG_TESTS",
-    1,
-    this
-);
-```
-只排除 reset test：
-```systemverilog
-uvm_resource_db #(bit)::set(
-    {"REG::", rm.invert.get_full_name(), ".*"},
-    "NO_REG_HW_RESET_TEST",
-    1,
-    this
-);
-```
-常需排除：
-- free-running counter。
-- 读清零字段。
-- 上电值受 strap 或 fuse 影响的字段。
-- 写一次字段。
-- 复位后很快被硬件修改的状态位。
+
+在教材版本中，默认的 `reset_blk` 是空任务，平台要先驱动 DUT 完成复位，或者在派生序列里实现这个任务。该序列会重置模型里的记录，再通过已绑定的总线读回寄存器，和模型里的复位值比较。
+如果自由运行计数器在复位释放的第一个周期就会变化，等总线读到它时已经不是复位值了。可以针对这一项使用单独的复位断言，再把它从通用复位值检查中排除。不要把整块寄存器的读写测试都关闭。
 
 ---
 
-### 7.6.3 检查读写功能的 sequence
+### 7.6.3 检查读写功能的sequence
+
 **`uvm_reg_access_seq`**
-检查寄存器前门和后门访问的一致性。
-概念流程：
+
+对适合读写的寄存器，从一条路径写入，再从另一条路径读回，可以把前面手工检查 `invert` 的过程推广到整个 block。
+
 ```text
 frontdoor write -> backdoor read -> compare
 backdoor write  -> frontdoor read -> compare
 ```
+
 ```systemverilog
 uvm_reg_access_seq access_seq;
 access_seq = uvm_reg_access_seq::type_id::create("access_seq");
 access_seq.model = rm;
 access_seq.start(null);
 ```
-它要求：
-- 前门 map 可工作。
-- 后门 HDL path 可工作。
-- 字段 access 属性正确。
-- DUT 当前没有其他 master 干扰。
-排除某个寄存器：
+
+运行前先确认前后门都可用，测试期间也没有其他主设备改写同一个寄存器。像自由计数器这样的特殊寄存器，可以在启动测试前单独排除。
+
 ```systemverilog
 uvm_resource_db #(bit)::set(
-    {"REG::", rm.counter.get_full_name(), ".*"},
+    {"REG::", rm.counter.get_full_name()},
     "NO_REG_ACCESS_TEST",
     1,
     this
 );
 ```
+
 **`uvm_mem_access_seq`**
+
 检查 memory 前后门读写一致性。
+
 ```systemverilog
 uvm_mem_access_seq mem_seq;
 mem_seq = uvm_mem_access_seq::type_id::create("mem_seq");
 mem_seq.model = rm;
 mem_seq.start(null);
 ```
+
 大 memory 全遍历可能非常耗时，应根据回归等级控制范围。
+
 **其他常见内建 sequence**
+
 | sequence | 目的 |
 |----------|------|
 | `uvm_reg_bit_bash_seq` | 对可写 bit 逐位写 0/1 并读回 |
 | `uvm_reg_mem_built_in_seq` | 组合执行多种寄存器/memory 检查 |
 | `uvm_mem_walk_seq` | 对 memory 执行 walking pattern |
-运行内建 sequence 前必须排除不适合通用算法的特殊寄存器。
 
 ---
 
 ## 7.7 寄存器模型的高级用法
-### 7.7.1 使用 `reg_predictor`
-**auto predict**
-前门 API 自己发起访问并根据 driver 返回结果更新 mirror：
+
+### 7.7.1 使用reg_predictor
+
+**自动预测从哪里得到数据**
+
+在前面的环境里，每一次前门写都是测试调用 `rm.invert.write` 发起的。打开自动预测，模型就能从这次操作的返回结果得知寄存器的新状态。
+
 ```systemverilog
 rm.default_map.set_auto_predict(1);
 ```
-这适合只有寄存器模型一个总线 master 的简单平台。
-局限：
-- 其他 master 发起的寄存器访问不会经过当前 RAL 调用。
-- 总线 monitor 看到的真实操作可能与 API 期望不同。
-- 多主机场景会漏掉外部写入。
-**explicit prediction**
-使用 monitor + `uvm_reg_predictor`：
+
+现在让另一个主设备也能访问总线。它把 `invert` 从 1 改回了 0，却没有调用测试里的 `write`。此时 DUT 已经恢复直通，参考模型仍会取反。输入 `8'h3C`，输出就会和预测的 `8'hC3` 对不上。
+
+**从 monitor 观测到的总线操作更新镜像**
+
+如果两个主设备的请求都经过同一个监测点，就可以把 monitor 收到的完整事务交给 `uvm_reg_predictor`。
+
 ```text
 bus monitor
      |
@@ -1043,12 +852,16 @@ adapter.bus2reg
      |
 reg map / mirrored value
 ```
-声明：
+
+在 test 中声明预测器和供它使用的适配器。
+
 ```systemverilog
 uvm_reg_predictor #(bus_transaction) predictor;
 my_adapter monitor_adapter;
 ```
-创建：
+
+在 `build_phase` 中把它们创建出来。
+
 ```systemverilog
 predictor = uvm_reg_predictor #(bus_transaction)::type_id::create(
     "predictor",
@@ -1056,11 +869,13 @@ predictor = uvm_reg_predictor #(bus_transaction)::type_id::create(
 );
 monitor_adapter = my_adapter::type_id::create("monitor_adapter");
 ```
-连接：
+
+接下来把 7.2 节的 `connect_phase` 换成下面的实现。
+
 ```systemverilog
 function void base_test::connect_phase(uvm_phase phase);
     super.connect_phase(phase);
-    rm.default_map.set_sequencer(env.bus_agt.sqr, reg_adapter);
+    rm.default_map.set_sequencer(env.bus_agt.sqr, adapter);
     predictor.map     = rm.default_map;
     predictor.adapter = monitor_adapter;
     env.bus_agt.mon.ap.connect(predictor.bus_in);
@@ -1068,22 +883,15 @@ function void base_test::connect_phase(uvm_phase phase);
     rm.default_map.set_auto_predict(0);
 endfunction
 ```
-predictor 的优点：
-- 以 monitor 观察到的实际总线行为为准。
-- 能看到多个 master 的访问。
-- 与总线级 scoreboard/coverage 数据源一致。
-- 更适合复杂 SoC 平台。
-常见错误：
-- predictor 没有设置 map。
-- predictor 没有设置 adapter。
-- monitor analysis port 没有连接。
-- monitor transaction 地址或读写数据不完整。
-- auto predict 未关闭，导致重复预测。
+
+再看那次写 0。monitor 采到地址 9 和写数据 0，适配器还原写操作，预测器按地址找到 `invert` 并更新镜像。参考模型要在预测生效之后取值。如果监测点漏掉了另一个主设备的请求，或者比对线程在预测器之前就读了镜像，仍然会看到旧值。
 
 ---
 
-### 7.7.2 `UVM_PREDICT_DIRECT` 与 mirror 操作
+### 7.7.2 使用UVM_PREDICT_DIRECT功能与mirror操作
+
 `predict()` 只修改模型，不访问 DUT。
+
 ```systemverilog
 bit ok;
 ok = rm.counter.predict(
@@ -1095,25 +903,29 @@ ok = rm.counter.predict(
 if (!ok)
     `uvm_error("PRED", "counter prediction failed")
 ```
-预测类型：
 
 | 类型 | 含义 |
 |------|------|
 | `UVM_PREDICT_DIRECT` | 参考模型直接指定模型值 |
 | `UVM_PREDICT_READ` | 按一次读操作语义预测 |
 | `UVM_PREDICT_WRITE` | 按一次写操作语义预测 |
-`read/peek/write/poke` 内部也会按操作类型触发预测。
-参考模型预测计数器：
+
+对 W1C 字段，`UVM_PREDICT_WRITE` 的参数表示写入的数据，模型还要计算清零后的状态。`UVM_PREDICT_DIRECT` 的参数则是已经算好的最终值。
+例如一个按帧累计字节数的计数器，每帧统计载荷、14 字节首部和 4 字节校验。若载荷长 46 字节，参考模型就要把计数加 64。
+
 ```systemverilog
 task my_model::process_packet(packet tr);
     uvm_reg_data_t count;
-    count = p_rm.counter.get();
+    count = p_rm.counter.get_mirrored_value();
     count += tr.payload.size() + 18;
     // 只更新 desired/mirrored，不写 DUT counter。
-    void'(p_rm.counter.predict(count));
+    if (!p_rm.counter.predict(count))
+        `uvm_error("PRED", "counter prediction failed")
 endtask
 ```
-测试结束时检查：
+
+等 DUT 处理完最后一帧、计数稳定后，读回计数器进行核对。
+
 ```systemverilog
 p_rm.counter.mirror(
     status,
@@ -1121,112 +933,65 @@ p_rm.counter.mirror(
     UVM_FRONTDOOR
 );
 ```
-这个例子的比较过程如下。
-```text
-reference model predicts expected counter
-                    |
-             RAL mirrored value
-                    |
-mirror reads DUT actual counter and checks
-```
+
 `mirror(UVM_CHECK)` 会将读回值与镜像中的期望值相比较，再按寄存器的预测规则更新镜像。`mirror(UVM_NO_CHECK)` 跳过这次比较。
 
 ---
 
-### 7.7.3 寄存器模型的随机化与 `update`
-字段、寄存器和 block 可形成随机化层次：
+### 7.7.3 寄存器模型的随机化与update
+
+如果希望测试随机选择哪些功能开启，可以对整块寄存器模型做随机化。也可以给某个字段加约束。比如要求初始化期间始终直通，就把这条约束加到 7.2 节的 `reg_invert` 类中。
+
 ```systemverilog
-class reg_invert extends uvm_reg;
-    rand uvm_reg_field reg_data;
-    constraint c_default {
-        reg_data.value == 0;
-    }
-endclass
+constraint c_default {
+    reg_data.value == 0;
+}
 ```
-可以随机化不同层级：
+
+只想生成一个新值时，下面三种范围任选一种。
+
 ```systemverilog
-assert(rm.randomize());
-assert(rm.invert.randomize());
-assert(rm.invert.reg_data.randomize());
+if (!rm.randomize()) `uvm_fatal("RAND", "block randomization failed")
+if (!rm.invert.randomize()) `uvm_fatal("RAND", "register randomization failed")
+if (!rm.invert.reg_data.randomize()) `uvm_fatal("RAND", "field randomization failed")
 ```
-要让字段参与上面的随机化，需要满足以下条件。
-- 字段句柄声明为 `rand`。
-- `configure()` 的 `is_rand` 参数为 1。
-- access 类型支持有意义的写操作。
-常见可随机属性包括：
-```text
-RW, WRC, WRS, WO, W1, WO1
-```
-随机化更新 desired value，不更新 mirrored value，也不访问 DUT。
-因此常与 update 配合：
+
+若要从 block 一直随机到字段，沿途的寄存器、字段句柄都要声明为 `rand`，字段的 `is_rand` 要打开，访问属性也要允许随机化。成功后改变的是期望值。为了将它们写入 DUT，还需要调用 `update`。
+
 ```systemverilog
-assert(rm.randomize()) else
+if (!rm.randomize())
     `uvm_fatal("REG_RAND", "register model randomization failed")
 rm.update(status, UVM_FRONTDOOR);
 ```
-适合随机初始化可配置寄存器。
-不应随机化：
-- RO 状态字段。
-- 硬件计数器。
-- reserved 字段。
-- 写后会触发不可逆动作的 command 位。
-- 会关闭时钟或复位当前总线的危险控制位。
 
----
-
-### 7.7.4 扩展位宽
-默认数据宽度由宏控制：
-```systemverilog
-`ifndef UVM_REG_DATA_WIDTH
-  `define UVM_REG_DATA_WIDTH 64
-`endif
-```
-地址宽度：
-```systemverilog
-`ifndef UVM_REG_ADDR_WIDTH
-  `define UVM_REG_ADDR_WIDTH 64
-`endif
-```
-byte enable 宽度通常由数据宽度推导：
-```systemverilog
-`ifndef UVM_REG_BYTENABLE_WIDTH
-  `define UVM_REG_BYTENABLE_WIDTH \
-      ((`UVM_REG_DATA_WIDTH-1)/8+1)
-`endif
-```
-若项目需要超过默认宽度，应在编译 UVM package 前统一定义这些宏。
-注意：
-- 所有编译单元必须看到一致宏值。
-- adapter 和 bus transaction 位宽也要同步修改。
-- simulator 预编译 UVM 库可能需要重新编译。
-- 数据、地址和 byte enable 三者必须一致。
+可以把时钟使能这样的关键控制位约束在工作值，单独测试关闭时钟的场景。否则一次随机写就可能关掉正在使用的接口，后续访问都等不到响应。
 
 ---
 
 ## 7.8 寄存器模型的其他常用函数
-### 7.8.1 `get_root_blocks`
-可查找验证平台中所有 root register block：
+
+### 7.8.1 get_root_blocks
+
+测试里若只有一个模型，直接传递它的句柄就很方便。调试一套有多块模型的环境时，`get_root_blocks` 可以列出所有没有父 block 的顶层模型，再按名字和类型找到目标。
+
 ```systemverilog
 uvm_reg_block blocks[$];
 reg_model     typed_rm;
 uvm_reg_block::get_root_blocks(blocks);
-if (blocks.size() == 0)
-    `uvm_fatal("RAL", "no root register block found")
-if (!$cast(typed_rm, blocks[0]))
-    `uvm_fatal("RAL", "root block type mismatch")
+foreach (blocks[i]) begin
+    if (blocks[i].get_full_name() == "rm" && $cast(typed_rm, blocks[i]))
+        break;
+end
+if (typed_rm == null)
+    `uvm_fatal("RAL", "reg_model named rm not found")
 ```
-root block 是没有父 `uvm_reg_block` 的最顶层 block。
-子 block 不会作为独立 root 返回。
-使用注意：
-- 平台可能有多个 root block，不能盲目取 `[0]`。
-- 应按 `get_full_name()` 或类型筛选。
-- `$cast` 必须检查返回值。
-- 显式传递模型句柄通常比全局查找更清晰。
 
 ---
 
-### 7.8.2 `get_reg_by_offset`
-可通过地址从 map 查找寄存器：
+### 7.8.2 get_reg_by_offset函数
+
+调试日志里只有地址时，可以在模型锁定之后用 map 反查寄存器。第二个参数指明访问方向，这样同一地址上读和写对应两个寄存器的情况也能区分。
+
 ```systemverilog
 uvm_reg target;
 target = rm.default_map.get_reg_by_offset(
@@ -1240,91 +1005,24 @@ else begin
     target.read(status, value, UVM_FRONTDOOR, rm.default_map);
 end
 ```
-层次 map 中，顶层 map 可按完整物理 offset 查找子 block 寄存器。
-例如：
+
+例如 7.4.1 节的 buffer 子模块，在顶层 map 中要用加过基地址的偏移查找。
+
 ```text
 buffer block base = 0x1000
 register offset   = 0x0003
 top map lookup    = 0x1003
 ```
-多地址寄存器可用 `get_addresses()` 查看所有映射地址：
+
+如果查到了目标寄存器，还可以取出它在这张 map 上占用的所有访问地址。例如 32 位计数器挂在 16 位总线上，通常会得到两个地址。
+
 ```systemverilog
 uvm_reg_addr_t addresses[];
-target.get_addresses(rm.default_map, addresses);
+if (target == null)
+    `uvm_fatal("RAL", "lookup failed")
+void'(target.get_addresses(rm.default_map, addresses));
 foreach (addresses[i])
     `uvm_info("RAL",
               $sformatf("address[%0d]=0x%0h", i, addresses[i]),
               UVM_LOW)
 ```
-
----
-
-## 7.9 实际工程中的建模流程
-### 7.9.1 从寄存器规格到 RAL
-建议流程：
-1. 统一寄存器规格源，如 IP-XACT、SystemRDL、CSV 或专用表格。
-2. 自动生成 `uvm_reg`、block、map 和 HDL path 骨架。
-3. 人工审查特殊 access、副作用和 volatile 属性。
-4. 编译并打印模型结构。
-5. 运行 HDL path 检查。
-6. 运行 reset value 检查。
-7. 运行可写位 bit-bash/access test。
-8. 接入 predictor。
-9. 在功能 sequence 中按名字访问寄存器。
-10. 把特殊寄存器排除规则纳入公共配置。
-寄存器数量较多时不推荐手工维护全部 RAL 类。
-手工代码更适合：
-- 极小模型。
-- 教学和原型。
-- 自定义特殊寄存器行为。
-- 对自动生成模型进行扩展。
-### 7.9.2 模型结构自检
-可打印模型：
-```systemverilog
-rm.print();
-```
-需要核对：
-- 每个寄存器名称与层次。
-- 每个 field 的宽度和 lsb。
-- map 基地址和 offset。
-- 总线 `n_bytes`。
-- endian。
-- access 属性。
-- reset value 与 has_reset。
-- HDL path。
-### 7.9.3 前门访问故障定位
-当 `reg.read/write` 不工作时：
-1. 检查 `status` 是否为 `UVM_IS_OK`。
-2. 检查 `lock_model()` 是否已经调用。
-3. 检查 map 是否 `set_sequencer()`。
-4. 检查 adapter 是否为 null。
-5. 打印 `reg2bus()` 输入的 addr/data/kind。
-6. 检查 bus sequence 是否进入 sequencer。
-7. 检查 driver 是否收到 item。
-8. 检查 monitor 看到的物理地址。
-9. 检查 `bus2reg()` 是否设置 data/status。
-10. 检查 byte addressing 与 endian。
-### 7.9.4 后门访问故障定位
-当 `peek/poke` 报错时：
-1. 打印寄存器完整 HDL path。
-2. 检查 root block `configure()` 的路径。
-3. 检查子 block 相对路径。
-4. 检查 `add_hdl_path_slice()` 名称、offset 和 size。
-5. 检查 RTL generate 层次和数组索引。
-6. 检查仿真器是否开启 VPI/ACC 可见性。
-7. 检查优化是否删除内部对象。
-8. 先运行 `uvm_reg_mem_hdl_paths_seq`。
-9. 对比直接 `uvm_hdl_read()` 的结果。
-10. 门级仿真重新核对网表层次。
-### 7.9.5 镜像不一致故障定位
-当 mirror check 失败时：
-- 检查字段 access 是否与 RTL 一致。
-- 检查 volatile 属性。
-- 检查是否存在另一个 bus master。
-- 检查 auto predict 与 predictor 是否同时开启。
-- 检查 monitor 是否重复发布 transaction。
-- 检查 read-clear/write-one-clear 副作用。
-- 检查参考模型 `predict()` 的时机和值。
-- 检查复位时是否调用 `rm.reset()`。
-- 检查后门 `poke()` 后模型是否按预期更新。
-- 检查实际采样时刻是否稳定。

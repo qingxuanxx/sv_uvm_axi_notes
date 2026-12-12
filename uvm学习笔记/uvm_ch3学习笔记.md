@@ -1,39 +1,9 @@
-# UVM实战 第 3 章学习笔记：UVM 基础
+# UVM实战 第3章 UVM基础
 
-`uvm_object` 是事务和许多配置对象的基类。`uvm_component` 也继承自它，并通过父组件和实例名组成验证平台的组件树。
+## 3.1 uvm_component与uvm_object
 
----
+### 3.1.1 uvm_component派生自uvm_object
 
-## 3.0 本章定位
-
-| 章节 | 核心问题 |
-|------|----------|
-| 3.1 | 什么类应该是 object，什么类应该是 component |
-| 3.2 | parent 和实例名如何形成 UVM 树 |
-| 3.3 | 如何自动 copy、compare、print、pack、unpack |
-| 3.4 | 如何过滤、重载、计数、停止和分流 UVM 日志 |
-| 3.5 | config_db 如何定位组件、决定优先级并完成配置 |
-
-读示例时，下面三组概念需要分清。
-
-1. 变量名、实例名和完整路径。
-2. 类型继承关系与 UVM 树的父子关系。
-3. config_db 的层次优先级与同层时间优先级。
-
-> **版本背景**：教材示例主要基于 UVM 1.1d。涉及 `starting_phase`、`set_config_*` 等内容时，应注意不同 UVM 版本的差异。
-
-### 对象、组件和实例路径
-
-- 事务和配置对象通常按需创建，通过句柄传递。
-- `uvm_component` 实例属于组件树，UVM 按 phase 调用它的方法。
-- `parent` 决定组件挂在哪里，`name` 决定它在这一层叫什么。
-- field automation 为已登记的字段提供 `copy`、`compare`、`print` 等操作。
-- `config_db` 类似按“类型 + 路径 + 字段名”投递配置，任意一项不匹配都会取不到。
-
----
-
-## 3.1 uvm_component 与 uvm_object
-### 3.1.1 uvm_component 派生自 uvm_object
 ```text
 uvm_void
 └── uvm_object
@@ -51,14 +21,10 @@ uvm_void
             ├── uvm_test
             └── uvm_root
 ```
-因此：
 
-- 所有 component 都是 object。
-- object 具有的许多基础能力，component 也继承到了。
-- 不是所有 object 都是 component。
-- 只有 component 能成为 UVM component 树的结点。
+沿着图往上找，driver 通过 `uvm_component`、`uvm_report_object` 继承到 `uvm_object`。报文走的是另一条分支。它们都能取名字、注册到 factory，但只有 driver 这类组件才在平台里占据一个固定的位置。
 
-**component 比普通 object 多出的核心能力**
+**普通对象和组件有哪些共同点？**
 
 | 能力 | uvm_object | uvm_component |
 |------|------------|---------------|
@@ -71,25 +37,27 @@ uvm_void
 | report 层次控制 | 基础能力 | 可沿 component 层次控制 |
 | config 层次查找 | 不作为普通树结点 | 支持 |
 
-component 两个最有代表性的特性：
+**继承关系和组件层次**
 
-1. 构造时通过 `parent` 建立树形关系。
-2. UVM 自动调用其 phase 方法。
+`my_driver` 是从哪个类派生出来的？看定义里的 `extends`。
 
-**类型继承与结构层次不要混淆**
-类型继承回答：
 ```text
 my_driver 是哪种类？
 my_driver extends uvm_driver
 ```
-结构层次回答：
+
+这个 driver 实例属于哪一个 agent？看它创建时的父组件。
+
 ```text
 drv 实例挂在哪个 component 下面？
 uvm_test_top.env.i_agt.drv
 ```
+
 同一个 `my_driver` 类型可以在不同 agent 中创建多个实例，它们类型相同，路径不同。
-### 3.1.2 常用的派生自 uvm_object 的类
-除 component 分支外，验证环境中的许多短生命周期对象都继承自 `uvm_object`。
+
+### 3.1.2 常用的派生自uvm_object的类
+
+先看几种常在仿真过程中创建的对象。报文可能发完就释放，寄存器模型和配置对象却可能一直保留到测试结束。
 
 | 类别 | 常见基类 | 主要作用 |
 |------|----------|----------|
@@ -100,14 +68,16 @@ uvm_test_top.env.i_agt.drv
 | register model 类 | `uvm_reg*` | 描述寄存器、字段、存储器和地址映射 |
 | phase object | `uvm_phase` | 表示和控制 phase |
 
-**transaction 应继承 uvm_sequence_item**
-虽然 UVM 中存在 `uvm_transaction`，用户定义的 transaction 通常仍应直接继承 `uvm_sequence_item`。
+**发送一个 packet 需要哪种基类？**
+
+要把报文交给 sequencer 和 driver，可以让它继承 `uvm_sequence_item`。
+
 ```systemverilog
 class packet extends uvm_sequence_item;
     rand bit [47:0] dmac;         // 目的 MAC，rand 表示可参与随机化
     rand bit [47:0] smac;         // 源 MAC
     rand byte       payload[];    // 动态数组，长度也可由约束控制
-
+    constraint size_c { payload.size() inside {[46:1500]}; }
     `uvm_object_utils(packet)     // 注册 object，后续可用 factory 创建
 
     function new(string name = "packet");
@@ -115,13 +85,11 @@ class packet extends uvm_sequence_item;
     endfunction
 endclass
 ```
-原因：
 
-- `uvm_sequence_item` 已经继承 `uvm_transaction`。
-- 它增加了 sequence/sequencer 握手所需信息。
-- 可以直接用于 `uvm_sequence #(packet)` 和 `uvm_driver #(packet)`。
+`uvm_sequence_item` 在 `uvm_transaction` 的基础上保存了序列、事务标识等信息。有了这些信息，同一个 sequencer 上的多条 sequence 才能在收到响应时找到各自的请求。
 
 **sequence 也是 object**
+
 ```systemverilog
 class packet_sequence extends uvm_sequence #(packet);
     `uvm_object_utils(packet_sequence) // sequence 本身也是 object
@@ -139,22 +107,15 @@ class packet_sequence extends uvm_sequence #(packet);
     endtask
 endclass
 ```
-sequence：
 
-- 不进入 component 树。
-- 没有 parent 参数。
-- 启动时与 sequencer 建立临时关系。
-- body 执行完成后，其任务生命周期结束。
+`packet_sequence` 启动时与某个 sequencer 建立联系，`body()` 执行完，再经过结束回调，`start()` 就可以返回。它的构造函数只需名字，不需要像组件那样指定一个父组件。
 
 **config object 与 config_db 的区别**
-二者不是同一个概念。
 
-| 名称 | 含义 |
-|------|------|
-| config object | 用户定义的配置对象，把多个参数组织在一个类中 |
-| config_db | UVM 提供的**传递配置的机制** |
+例如想给输入 agent 配置前导字节数、是否主动驱动和虚接口。可以定义一个 `agent_config` 把三项放在一起，再用 `uvm_config_db#(agent_config)` 把这个对象交给 agent。
 
-典型做法：
+`agent_config` 负责把参数放在一起，`config_db` 负责把这份配置传给目标实例。
+
 ```systemverilog
 class agent_config extends uvm_object;
     uvm_active_passive_enum is_active; // 控制 agent 是否包含 driver/sequencer
@@ -168,10 +129,14 @@ class agent_config extends uvm_object;
     endfunction
 endclass
 ```
-然后把整个 config object 通过 config_db 传给 agent。
-### 3.1.3 常用的派生自 uvm_component 的类
+
+若输入和输出 agent 的工作模式不同，就分别创建两个配置对象。传给两边同一个对象句柄，后面改一边的 `is_active`，另一边看到的值也会变化。
+
+### 3.1.3 常用的派生自uvm_component的类
+
 **uvm_driver**
-driver 把 transaction 转换成 DUT 接口信号。 参数化 driver 中常用的内建成员包括：
+
+driver 从 sequencer 取到一笔报文，再把字段逐拍送到引脚上。例如在 `uvm_driver #(packet)` 里，下面这些成员已经由基类声明。
 
 | 成员 | 作用 |
 |------|------|
@@ -182,6 +147,9 @@ driver 把 transaction 转换成 DUT 接口信号。 参数化 driver 中常用�
 
 ```systemverilog
 class my_driver extends uvm_driver #(packet);
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(my_driver)
     task main_phase(uvm_phase phase);
         forever begin
@@ -192,58 +160,72 @@ class my_driver extends uvm_driver #(packet);
     endtask
 endclass
 ```
+
 **uvm_monitor**
-monitor 把 DUT 接口信号恢复成 transaction。 `uvm_monitor` 相比 `uvm_component` 没有增加很多字段，但继承专用基类能明确组件语义。
+
+monitor 沿着相反的方向工作。它观察接口，把已经发生的传输还原成 transaction。用 `uvm_monitor` 作为基类，读到类声明就知道这个组件负责采样。
+
 ```systemverilog
 class my_monitor extends uvm_monitor;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     uvm_analysis_port #(packet) ap;
     `uvm_component_utils(my_monitor)
 endclass
 ```
-技术上直接继承 `uvm_component` 也能实现 monitor，但不推荐破坏语义分类。
-**uvm_sequencer**
-sequencer：
 
-- 管理一个或多个 sequence。
-- 仲裁 sequence 的 item 请求。
-- 与 driver 的 seq_item_port 建立连接。
-- 把 sequence item 转交给 driver。
+**uvm_sequencer**
+
+同一个 driver 可能既要发正常包，又要偶尔发一个错误包。两条 sequence 同时申请时，sequencer 负责仲裁，再通过与 `seq_item_port` 相连的导出端交给 driver。
 
 ```systemverilog
 class my_sequencer extends uvm_sequencer #(packet);
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(my_sequencer)
 endclass
 ```
+
 **uvm_scoreboard**
-scoreboard 比较 reference model 和 monitor 的输出。 `uvm_scoreboard` 也没有增加大量专用 API，但能清楚表达组件职责。
+
+scoreboard 把参考模型的期望结果与 monitor 收到的实际结果配对。顺序返回的接口可以按队列比较，允许乱序返回的接口还需要按标识找到对应请求。
+
 **reference model**
-UVM 没有专门的 `uvm_reference_model` 类。 reference model 通常直接继承 `uvm_component`。
+
+UVM 没有专门的 `uvm_reference_model` 类。reference model 通常直接继承 `uvm_component`。
+
 ```systemverilog
 class my_model extends uvm_component;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(my_model)
 endclass
 ```
+
 它可以使用 SystemVerilog 算法，也可以通过 DPI 调用 C/C++ 模型。
+
 **uvm_agent**
-agent 封装同一协议的 sequencer、driver 和 monitor。 `uvm_agent` 提供 `is_active`：
+
+同一接口的 sequencer、driver 和 monitor 通常放在一个 agent 里。`uvm_agent` 用 `is_active` 表示它要主动发包，还是只观察。
 
 | 值 | 结构 |
 |----|------|
 | `UVM_ACTIVE` | sequencer + driver + monitor |
 | `UVM_PASSIVE` | monitor |
 
-agent 的主要价值是协议封装与复用。
 **uvm_env**
-env 容纳平台中固定存在的组件和连接。 不同 test 通常复用同一个 env，只改变配置和 sequence。
+
+env 容纳平台中固定存在的组件和连接。不同 test 通常复用同一个 env，只改变配置和 sequence。
+
 **uvm_test**
-所有具体测试用例通常继承 `uvm_test` 或项目自己的 `base_test`。 test 负责：
 
-- 创建 env。
-- 配置平台。
-- 选择或启动 sequence。
-- 设置超时和报告策略。
+具体用例继承 `uvm_test` 或项目已有的 `base_test`，选定环境、参数和激励。例如，测试用例可以把输入端 driver 的前导字节数 `pre_num` 从 7 改为 100，输出端的观察和比较照常进行。
 
-### 3.1.4 与 uvm_object 相关的宏
+### 3.1.4 与uvm_object相关的宏
+
 **object 注册宏对照**
 
 | 类是否参数化 | 是否使用 field automation | 注册宏 |
@@ -251,32 +233,49 @@ env 容纳平台中固定存在的组件和连接。 不同 test 通常复用同
 | 否 | 否 | `uvm_object_utils` |
 | 是 | 否 | `uvm_object_param_utils` |
 | 否 | 是 | `uvm_object_utils_begin/end` |
-| 是 | 是 | `uvm_object_param_utils_begin/end` |
+| 是 | 是 | `uvm_object_param_utils_begin` 到 `uvm_object_utils_end` |
 
-普通 object：
+只需要给工厂登记普通对象类型时，一行 `uvm_object_utils` 就够了。
+
 ```systemverilog
 class packet extends uvm_sequence_item;
+    function new(string name = "packet");
+        super.new(name);
+    endfunction
     `uvm_object_utils(packet)
 endclass
 ```
-参数化 object：
+
+如果数据宽度可以变，把类参数也带进注册宏。
+
 ```systemverilog
 class data_item #(int WIDTH = 32) extends uvm_sequence_item;
+    function new(string name = "data_item");
+        super.new(name);
+    endfunction
     rand bit [WIDTH-1:0] data;
     `uvm_object_param_utils(data_item #(WIDTH))
 endclass
 ```
-使用字段自动化：
+
+如果还想让工具自动打印和比较 `data`，把单行宏换成下面的写法。
+
 ```systemverilog
 class packet extends uvm_sequence_item;
+    function new(string name = "packet");
+        super.new(name);
+    endfunction
     rand bit [31:0] data;
     `uvm_object_utils_begin(packet)
         `uvm_field_int(data, UVM_ALL_ON)
     `uvm_object_utils_end
 endclass
 ```
-begin/end 之间没有 field 宏在语法上也可以成立，但没有字段自动化收益。
-### 3.1.5 与 uvm_component 相关的宏
+
+字段宏写在 `_begin` 和 `_end` 之间。参数化类的开始宏多了 `_param`，结束宏仍用 `uvm_object_utils_end`。
+
+### 3.1.5 与uvm_component相关的宏
+
 **component 注册宏对照**
 
 | 类是否参数化 | 是否使用 field automation | 注册宏 |
@@ -284,156 +283,89 @@ begin/end 之间没有 field 宏在语法上也可以成立，但没有字段自
 | 否 | 否 | `uvm_component_utils` |
 | 是 | 否 | `uvm_component_param_utils` |
 | 否 | 是 | `uvm_component_utils_begin/end` |
-| 是 | 是 | `uvm_component_param_utils_begin/end` |
+| 是 | 是 | `uvm_component_param_utils_begin` 到 `uvm_component_utils_end` |
 
-普通 component：
+给 driver 注册时要用组件宏。工厂创建它时，需要把实例名和父组件一起传给构造函数。
+
 ```systemverilog
 class my_driver extends uvm_driver #(packet);
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(my_driver)
 endclass
 ```
-带字段自动化的 component：
+
+现在把前导字节数 `pre_num` 也登记进去。
+
 ```systemverilog
 class my_driver extends uvm_driver #(packet);
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     int pre_num;
     `uvm_component_utils_begin(my_driver)
         `uvm_field_int(pre_num, UVM_ALL_ON)
     `uvm_component_utils_end
 endclass
 ```
-component 中使用 field automation 的特殊价值之一，是配合 `super.build_phase` 自动应用同名配置字段。
 
-三个条件缺一不可：**[1] begin/end 版注册宏；[2] 字段用 `uvm_field_*` 登记；[3] build_phase 调用 `super.build_phase(phase)`**。三者齐备时，config_db 同名配置自动填进成员变量，无需手写 get。
+`uvm_component_utils` 完成类型注册。带 `_begin` 和 `_end` 的写法还可以把成员交给字段自动化机制处理。这里登记 `pre_num`，到 3.5.3 节可以直接观察它在 `build_phase` 中怎样从初值变为配置值。
 
-```systemverilog
-class my_driver extends uvm_driver #(packet);
-    int pre_num;                            // [1] 成员变量
-    `uvm_component_utils_begin(my_driver)   // [2] begin/end 版注册宏
-        `uvm_field_int(pre_num, UVM_ALL_ON) // [3] 字段用 uvm_field_* 登记
-    `uvm_component_utils_end
-    function void build_phase(uvm_phase phase);
-        super.build_phase(phase);           // [4] super 内部自动 get 同名配置，无需手写 get
-    endfunction
-endclass
-```
+### 3.1.6 uvm_component的限制
 
-test 只需 set：`uvm_config_db#(int)::set(this, "env.i_agt.drv", "pre_num", 100);`  // [5] 同名配置，自动填入 pre_num
-> 注意：object 无 build_phase，此机制仅 component 可用；自动配置较隐式，重要配置建议显式 get。
-### 3.1.6 uvm_component 的限制
-component 虽然继承 object，但由于它是树结点，并非所有 object 操作都适合它。
-**clone 不适合 component**
-object 的 `clone()` 可以理解为： `clone = new + copy`（新建一个对象，再把内容复制过去）
-
-object 示例：
+一包数据可以先留个副本，给参考模型慢慢处理。对于已经实现了字段复制的 `packet`，做法如下。
 
 ```systemverilog
-packet p1;
-packet p2;
+packet p1, p2;
 p1 = packet::type_id::create("p1");
-assert(p1.randomize());
-$cast(p2, p1.clone());            // clone 自己分配目标对象
-```
-component clone 存在问题：
-
-| 问题 | 解释 |
-|------|------|
-| parent 无法指定 | clone 是"自己分配新对象"，过程中没人给它传 parent → 新组件挂到哪？ |
-| 名字可能冲突 | 树里每个结点名字要唯一，clone 出的新对象名字无法保证唯一 |
-| 没有明确挂树时机 | component 必须在 build_phase 阶段挂到树上，clone 发生在任意时刻，破坏生命周期 |
-
-因此 **object 可以随便复制，component 是"树上的固定设备"，不能随便克隆**——树的规则（parent、唯一名、build 时机）不允许。
-**copy 与 clone 的区别**
-
-| 操作 | 目标对象是否必须先创建 | 是否分配新对象 |
-|------|------------------------|----------------|
-| `copy` | ✅ 要（先 `new` 出目标） | 否（复制到已有对象里） |
-| `clone` | ❌ 不用（clone 自己分配） | 是（新建一个） |
-
-component 已经被正确创建并拥有 parent 后，理论上可以对字段执行 copy；但不要用 copy 复制结构关系。
-
-代码对比：
-```systemverilog
-// copy：先有目标，再复制
-packet dst = packet::type_id::create("dst");  // [1] 先创建目标
-dst.copy(src);                                // [2] 把 src 内容复制进 dst
-
-// clone：一步到位
-packet dst2;
-$cast(dst2, src.clone());                     // clone 内部自己 new + copy
+if (!p1.randomize()) `uvm_fatal("PKT", "randomization failed")
+if (!$cast(p2, p1.clone())) `uvm_fatal("PKT", "bad clone type")
 ```
 
-`copy()` 把字段复制到已有对象，`clone()` 先创建对象，再复制字段。
-
-对 component 的态度：
-
-- clone：❌ 禁止（树的问题）
-- copy：⚠️ 可以复制字段，但不要用 copy 复制结构关系（parent 这种"结构"不能靠 copy 建立）
+要得到第二个 driver，就要另建一个组件，给它唯一的同级实例名和正确的父组件，还要连好端口、配置接口。复制字段无法完成这些工作，UVM 也不支持通过 `clone()` 复制组件。
+`dst.copy(src)` 把字段写进已有的目标对象。`src.clone()` 会分配新对象并复制内容，返回的是基类句柄，所以示例里还用 `$cast` 检查并转换类型。直接写 `dst = src`，则两个句柄指向同一包。
 
 **同一父结点下名字必须唯一**
-错误示例：
+
+下面两个句柄的变量名不同，传给工厂的实例名却相同，第二个组件创建时会报重名错误。
+
 ```systemverilog
 a1 = comp_a::type_id::create("a1", this);
 a2 = comp_a::type_id::create("a1", this); // 错：同一 parent 下重名
 ```
-正确：
+
+给第二个实例换个名字，就能从路径分辨两个组件。
+
 ```systemverilog
 a1 = comp_a::type_id::create("a1", this);
 a2 = comp_a::type_id::create("a2", this);
 ```
-原因：
 
-- child 的名字参与 UVM 路径。
-- 同级重名会使路径无法唯一标识组件。
+### 3.1.7 uvm_component与uvm_object的二元结构
 
-### 3.1.7 uvm_component 与 uvm_object 的二元结构
-UVM 把验证元素分成两类管理。
-**长期存在的结构**
-component 通常在 build_phase 创建，贯穿整个仿真：
+一条测试要发 100 个包。搭建时，`test` 创建 `env`，`env` 再创建 agent、模型和 scoreboard。运行时，driver 一直在同一条路径上等请求，sequence 可以陆续创建 100 个 `packet`。
 
-- test。
-- env。
-- agent。
-- sequencer。
-- driver。
-- monitor。
-- model。
-- scoreboard。
-
-**按需产生的数据或行为**
-object 可以频繁创建、传递和销毁：
-
-- transaction。
-- sequence。
-- config object。
-- register item。
-
-| 判断问题 | 是 | 否 |
-|----------|----|----|
-| 需要成为 UVM 树结点吗 | component | 继续判断 |
-| 需要自动执行 phase 吗 | component | object |
-| 只是数据、配置或临时行为吗 | object | 重新审视职责 |
-
-> **最实用的判断**：长期存在并参与平台结构的是 component；短生命周期的数据和场景通常是 object。
+把测试改成 1000 个包，组件树不用跟着长十倍。相反，若增加一路物理输入，就需要为它再建一个 agent，给里面的 driver 配上另一套接口。判断一个类要用哪种基类，可以先看它是否需要在组件树中有固定位置、由 UVM 调度各个阶段。
 
 ---
 
-## 3.2 UVM 的树形结构
-UVM 用一棵 component 树管理验证平台。 树形结构使框架能够：
+## 3.2 UVM的树形结构
 
-- 统一执行 phase。
-- 递归设置 report 策略。
-- 根据路径查找 config。
-- 构造稳定的组件层次。
-- 遍历和调试平台结构。
+前面已经看到，两个同类型的 driver 能靠路径区分开来。路径是怎样产生的？从创建 agent 时传入的第二个参数看起。
 
-### 3.2.1 uvm_component 中的 parent 参数
-标准 component 构造函数：
+### 3.2.1 uvm_component中的parent参数
+
+每个组件都把 `parent` 传给父类的构造函数。
+
 ```systemverilog
 function new(string name, uvm_component parent);
     super.new(name, parent);
 endfunction
 ```
-在父 component 中创建子 component：
+
+在 env 中创建输入 agent 时，`this` 指向当前 env。
+
 ```systemverilog
 function void my_env::build_phase(uvm_phase phase);
     super.build_phase(phase);
@@ -443,16 +375,15 @@ function void my_env::build_phase(uvm_phase phase);
     );
 endfunction
 ```
-`this` 使 UVM 得知：
 
-- env 拥有 child `i_agt`。
-- `i_agt` 的 parent 是 env。
-- env 的 child 列表中应加入 `i_agt`。
+`i_agt` 成为 env 的直接子组件后，`i_agt.get_parent()` 返回 env，env 也可以按名字找到它。
 
-**成员变量关系不等于 UVM parent 关系**
-SystemVerilog 知道 `i_agt` 是 env 的成员变量，但 UVM 框架不会自动从语言成员关系推导 parent。 parent 必须在 component 创建时显式传递。 错误： `i_agt = new("i_agt", null);      // 会挂到 uvm_top，而不是当前 env` 正确： `i_agt = my_agent::type_id::create("i_agt", this);`
-### 3.2.2 UVM 树的根
+如果改成 `i_agt = new("i_agt", null);`，这个变量仍属于 env，UVM 却会把新组件挂到根下面。现在原来指向 `env.i_agt.drv` 的配置就找不到它了。
+
+### 3.2.2 UVM树的根
+
 `uvm_top` 是组件树的根。由 `run_test()` 创建的测试实例名为 `uvm_test_top`，是它的子节点。
+
 ```text
 uvm_top : uvm_root
 └── uvm_test_top : my_caseN
@@ -466,7 +397,8 @@ uvm_top : uvm_root
         └── o_agt
             └── mon
 ```
-重要关系：
+
+从最下方的 monitor 逐级调用 `get_parent()`，可以沿着这棵树回到根。
 
 | 结点 | parent |
 |------|--------|
@@ -476,33 +408,48 @@ uvm_top : uvm_root
 | env 下的 agent/model/scoreboard | env |
 
 **parent 为 null 的 component**
-若创建 component 时 parent 为 null，UVM 会把它挂到 `uvm_top` 下。 `extra_env = my_env::type_id::create("extra_env", null);` 结果类似：
+
+假如另建一个 `extra_env = my_env::type_id::create("extra_env", null);`，它会和 `uvm_test_top` 并列成为根的子组件。
+
 ```text
 uvm_top
 ├── uvm_test_top
 └── extra_env
 ```
+
 这样保证系统中仍只有一棵 UVM 树。
+
 **获取 uvm_root**
+
 ```systemverilog
 uvm_root root;
 root = uvm_root::get();           // 获取全局唯一 uvm_root
 ```
-也可以使用全局变量 `uvm_top`。 `uvm_root::get()` 体现 singleton 模式：系统中只有一个根实例。
+
+也可以直接用全局变量 `uvm_top`。它和 `uvm_root::get()` 取得的是同一个根实例。
+
 ### 3.2.3 层次结构相关函数
+
 **get_parent**
+
 ```systemverilog
 uvm_component parent;
 parent = get_parent();
 ```
+
 当前 component 只有一个 parent，因此不需要参数。
+
 **get_child**
+
 ```systemverilog
 uvm_component child;
 child = get_child("drv");
 ```
+
 一个 component 可以有多个 child，因此按实例名获取。
+
 **get_children**
+
 ```systemverilog
 uvm_component children[$];
 get_children(children);           // 把所有直接 child 放入队列
@@ -514,8 +461,11 @@ foreach (children[i]) begin
     )
 end
 ```
+
 `get_children` 只返回直接孩子，不会自动递归整个子树。
+
 **get_first_child 与 get_next_child**
+
 ```systemverilog
 string child_name;
 uvm_component child;
@@ -527,18 +477,18 @@ if (get_first_child(child_name)) begin
     while (get_next_child(child_name));
 end
 ```
-`child_name` 是遍历状态变量：
 
-- 不必预先赋值。
-- 遍历期间不要随意修改。
-- 通过 ref 在函数之间传递状态。
+`get_first_child` 把第一个子组件的名字写入 `child_name`，`get_next_child` 再依据这个名字找下一个。遍历期间要把同一个变量原样传下去。
 
 **get_num_children**
+
 ```systemverilog
 int count;
 count = get_num_children();
 ```
+
 返回当前 component 的直接 child 数量。
+
 **常用层次函数速查**
 
 | 函数 | 作用 |
@@ -554,17 +504,12 @@ count = get_num_children();
 
 ---
 
-## 3.3 field automation 机制
-field automation 通过 `uvm_field_*` 宏注册字段，并为这些字段提供通用操作。 主要能力：
+## 3.3 field automation机制
 
-- copy。
-- compare。
-- print。
-- pack/unpack。
-- record。
-- component 配置字段自动应用。
+给 `packet` 加一个字段，打印、复制和比较都要能看到它。字段自动化的做法是把需要参与这些操作的字段登记在类里，UVM 再根据每个字段的标志决定怎样处理。第 2 章里参考模型调用的 `copy`、记分板调用的 `compare` 都会用到这份登记。
 
-### 3.3.1 field automation 机制相关的宏
+### 3.3.1 field automation机制相关的宏
+
 **标量字段**
 
 | 字段类型 | 宏 |
@@ -576,115 +521,79 @@ field automation 通过 `uvm_field_*` 宏注册字段，并为这些字段提供
 | event | `uvm_field_event` |
 | string | `uvm_field_string` |
 
-示例：
+假设一个包有数据、帧类型和来源三项信息。整型和字符串只需给出字段名及标志，枚举还要给出类型名。
+
 ```systemverilog
 typedef enum {GOOD_FRAME, BAD_FRAME} frame_kind_e;
 class packet extends uvm_sequence_item;
+    function new(string name = "packet");
+        super.new(name);
+    endfunction
     rand bit [31:0] data;
     rand frame_kind_e kind;
     string source;
-    `uvm_object_utils_begin(packet)                       // [1] 注册 object + 开始字段登记
-        `uvm_field_int   (data,   UVM_ALL_ON)             // [2] 登记整数字段：copy/compare/print/pack 全自动
-        `uvm_field_enum  (frame_kind_e, kind, UVM_ALL_ON) // [3] 登记枚举字段（必须显式带枚举类型名）
-        `uvm_field_string(source, UVM_ALL_ON)             // [4] 登记字符串字段
-    `uvm_object_utils_end                                 // [5] 结束字段登记
+    `uvm_object_utils_begin(packet)                       // 注册 object + 开始字段登记
+        `uvm_field_int   (data,   UVM_ALL_ON)             // 登记整数字段：copy/compare/print/pack 全自动
+        `uvm_field_enum  (frame_kind_e, kind, UVM_ALL_ON) // 登记枚举字段（必须显式带枚举类型名）
+        `uvm_field_string(source, UVM_ALL_ON)             // 登记字符串字段
+    `uvm_object_utils_end                                 // 结束字段登记
 endclass
 ```
-枚举标量宏需要显式给出枚举类型。
-**动态数组字段**
 
-| 动态数组元素 | 宏 |
-|--------------|----|
-| int/bit/byte 等 | `uvm_field_array_int` |
-| enum | `uvm_field_array_enum` |
-| object | `uvm_field_array_object` |
-| string | `uvm_field_array_string` |
+同样是字节序列，用定长数组、动态数组和队列保存时，要选对应的宏。
 
-```systemverilog
-rand byte payload[];
-`uvm_field_array_int(payload, UVM_ALL_ON)
-```
-**静态数组字段**
+| 声明 | 在 `uvm_object_utils_begin` 和 `uvm_object_utils_end` 之间登记 |
+|---|---|
+| `byte header[14];` | `uvm_field_sarray_int(header, UVM_ALL_ON)` |
+| `byte payload[];` | `uvm_field_array_int(payload, UVM_ALL_ON)` |
+| `byte pending[$];` | `uvm_field_queue_int(pending, UVM_ALL_ON)` |
+| `int counters[string];` | `uvm_field_aa_int_string(counters, UVM_ALL_ON)` |
 
-| 静态数组元素 | 宏 |
-|--------------|----|
-| int/bit/byte 等 | `uvm_field_sarray_int` |
-| enum | `uvm_field_sarray_enum` |
-| object | `uvm_field_sarray_object` |
-| string | `uvm_field_sarray_string` |
+最后一行按端口名保存计数。关联数组的宏名中先写元素类型 `int`，再写下标类型 `string`。
 
-**队列字段**
+### 3.3.2 field automation机制的常用函数
 
-| 队列元素 | 宏 |
-|----------|----|
-| int/bit/byte 等 | `uvm_field_queue_int` |
-| enum | `uvm_field_queue_enum` |
-| object | `uvm_field_queue_object` |
-| string | `uvm_field_queue_string` |
-
-**关联数组字段**
-关联数组宏名称同时编码“元素类型”和“索引类型”。 格式可理解为： `uvm_field_aa_<value_type>_<index_type>` 例如：
-```systemverilog
-int counters[string];
-`uvm_field_aa_int_string(counters, UVM_ALL_ON)
-```
-表示：
-
-- 存储值类型是 int。
-- 索引类型是 string。
-
-常见宏：
-
-- `uvm_field_aa_int_string`。
-- `uvm_field_aa_string_string`。
-- `uvm_field_aa_object_string`。
-- `uvm_field_aa_int_int`。
-- `uvm_field_aa_string_int`。
-- `uvm_field_aa_object_int`。
-
-**宏选择口诀**
-```text
-先看容器：标量 / array / sarray / queue / aa
-再看元素：int / enum / object / string
-若是关联数组，再看 index 类型
-```
-### 3.3.2 field automation 机制的常用函数
 **copy**
+
 ```systemverilog
 packet src;
 packet dst;
 src = packet::type_id::create("src");
 dst = packet::type_id::create("dst");
-assert(src.randomize());
+if (!src.randomize()) `uvm_fatal("PKT", "randomization failed")
 dst.copy(src);                    // 调用者 dst 是复制目标
 ```
-记忆： `目标.copy(来源)` 目标对象必须先创建。
+
+复制完成后改动 `src.data`，`dst.data` 仍是复制时的值。
+
 **compare**
+
 ```systemverilog
 bit same;
 same = actual.compare(expected);
 ```
-返回值：
 
-| 结果 | 含义 |
-|------|------|
-| 1 | 已注册并参与比较的字段一致 |
-| 0 | 至少一个比较字段不一致 |
+`compare` 返回一个布尔值。
 
-比较是否对称取决于自定义实现和 comparer 配置；常规字段比较可按 actual.compare(expected) 理解。
+结果为 1，表示参与比较的字段都一致。若自定义了 `do_compare`，或者某个字段设置了 `UVM_NOCOMPARE`，就要看实际采用了哪些比较规则。
+
 **pack_bytes 与 unpack_bytes**
+
 ```systemverilog
 byte unsigned bytes[];
 int bit_count;
 bit_count = tr.pack_bytes(bytes); // 返回打包的 bit 数
 ```
-恢复：
+
+接收端使用同一套 packer 配置，把字节流还原成对象。
+
 ```systemverilog
 packet tr2;
 tr2 = packet::type_id::create("tr2");
 // 若 tr2 含动态数组，必要时先确定数组大小
 bit_count = tr2.unpack_bytes(bytes);
 ```
+
 **pack 与 unpack**
 
 | 函数 | 流元素类型 |
@@ -693,56 +602,54 @@ bit_count = tr2.unpack_bytes(bytes);
 | `pack_bytes`/`unpack_bytes` | byte |
 | `pack_ints`/`unpack_ints` | int |
 
-所有 pack/unpack 都要关注：
-
-- field 注册顺序。
-- 大小端配置。
-- 动态数组长度。
-- 不应在线上传输的控制字段。
+打包时按登记顺序处理字段。核对线上字节时，还要看 packer 的端序和动态数组长度的处理方式。像错误注入开关这样的测试参数，通常应该留在测试平台内部。
 
 **print**
-`tr.print();` print 会显示参与打印的注册字段。 调试 transaction 时比逐字段 `$display` 更统一。
+
+`tr.print();` 会按注册信息打印字段。对照期望包和实际包时，可以直接看出哪个字段不一致。
+
 **clone**
+
 ```systemverilog
 packet copy_tr;
-$cast(copy_tr, tr.clone());
-//  [1] tr.clone()  → 复制 tr，造出新 packet（但以 uvm_object 句柄返回）
-//  [2] $cast(...)  → 把 uvm_object 句柄转回 packet 类型，存入 copy_tr
-//  [3] 之后 copy_tr.dmac 就能用了 ✅
+if (!$cast(copy_tr, tr.clone()) || copy_tr == null)
+    `uvm_fatal("CLONE", "packet clone failed")
 ```
-clone 返回 `uvm_object` 句柄，所以常需要 `$cast` 转回具体类型。
-### 3.3.3 field automation 机制中标志位的使用
-有些字段需要 print/compare/copy，但不能进入协议 pack。 例如 `crc_err` 只是测试控制标志，不是以太网帧字段。
+
+`clone()` 先创建对象，再复制原对象的内容，返回类型是 `uvm_object`。转回 `packet` 后，就能访问 `copy_tr.dmac` 等具体字段了。
+
+### 3.3.3 field automation机制中标志位的使用
+
+假设 `crc_err` 决定这次是否故意发错校验。为了在失败日志中看出是哪种包，打印和复制都希望保留它，但传到引脚上的只有数据和校验字段。
+
 ```systemverilog
 class packet extends uvm_sequence_item;
-    rand bit [31:0] crc;
-    rand bit        crc_err;      // 控制是否故意产生错误 CRC
-    function void post_randomize();
-        if (!crc_err)
-            crc = calc_crc();     // 正常帧计算正确 CRC
-        // crc_err==1 时保留随机 CRC，制造错误激励
+    function new(string name = "packet");
+        super.new(name);
     endfunction
+    rand bit [31:0] data;
+    rand bit        crc_err;
+    bit [31:0]      crc;
+
+    function void post_randomize();
+        crc = calc_crc(data);
+        if (crc_err) crc[0] = ~crc[0];
+    endfunction
+
+    // 练习只演示注错和打包，实际协议换成对应的 CRC 算法
+    function bit [31:0] calc_crc(bit [31:0] word_data);
+        return {31'b0, ^word_data}; // 用奇偶校验演示字段打包，省略协议 CRC 算法
+    endfunction
+
     `uvm_object_utils_begin(packet)
+        `uvm_field_int(data,    UVM_ALL_ON)
         `uvm_field_int(crc,     UVM_ALL_ON)
         `uvm_field_int(crc_err, UVM_ALL_ON | UVM_NOPACK)
     `uvm_object_utils_end
 endclass
 ```
-这样 `crc_err`：
 
-- 可以被 print。
-- 可以被 copy。
-- 可以参与 compare。
-- 不会被 pack 到 DUT 接口数据流。
-
-`UVM_ALL_ON | UVM_NOPACK` 的叠加效果：
-
-```text
-UVM_ALL_ON  = copy ✅ + compare ✅ + print ✅ + pack ✅
-UVM_NOPACK  = 把 pack 关掉
-─────────────────────────── 叠加结果 ───────────────────────────
-crc_err     = copy ✅ + compare ✅ + print ✅ + pack ❌
-```
+`crc_err` 设置了 `UVM_ALL_ON | UVM_NOPACK`，所以可以打印、复制、比较，但打包时会跳过。上例数据和校验各 32 位，`pack_bytes` 只应得到 64 位。若 monitor 无法从线上恢复这个测试开关，又要让收发两端做普通字段比较，还应给它加上 `UVM_NOCOMPARE`。
 
 **常用 field 标志**
 
@@ -754,66 +661,11 @@ crc_err     = copy ✅ + compare ✅ + print ✅ + pack ❌
 | record | `UVM_RECORD` | `UVM_NORECORD` |
 | pack | `UVM_PACK` | `UVM_NOPACK` |
 
-常见组合：
-```systemverilog
-`uvm_field_int(ctrl, UVM_ALL_ON | UVM_NOPACK)
-```
-标志本质上是位掩码，因此使用按位或 `|` 组合。 当同时存在 PACK 与 NOPACK 时，禁止标志用于覆盖对应功能。
-**哪些字段通常不应该 pack**
+标志用按位或 `|` 组合。对同一项操作，禁止标志优先。例如 `UVM_NOPACK` 只关闭该字段的打包和解包，不会顺带禁止打印。
 
-- 错误注入开关。
-- transaction 来源标签。
-- 调试计数器。
-- 时间戳。
-- 期望值辅助字段。
-- 不属于线协议的数据。
+## 3.4 UVM中打印信息的控制
 
-### 3.3.4 field automation 中宏与 if 的结合
-某些协议字段只在特定类型事务中出现。 例如 VLAN 帧比普通以太网帧多一组 VLAN 字段。
-```systemverilog
-class packet extends uvm_sequence_item;
-    rand bit [47:0] dmac;
-    rand bit [47:0] smac;
-    rand bit [15:0] vlan_info1;
-    rand bit [2:0]  vlan_info2;
-    rand bit        vlan_info3;
-    rand bit [11:0] vlan_info4;
-    rand bit [15:0] ether_type;
-    rand byte       payload[];
-    rand bit [31:0] crc;
-    rand bit        is_vlan;      // 控制是否包含 VLAN 字段
-    `uvm_object_utils_begin(packet)                    // [1] 注册 + 开始字段登记
-        `uvm_field_int(dmac, UVM_ALL_ON)               // [2] 登记 dmac（两种帧都有）
-        `uvm_field_int(smac, UVM_ALL_ON)               // [3] 登记 smac（两种帧都有）
-        if (is_vlan) begin                             // [4] 只有 VLAN 帧才登记下面 4 个 VLAN 字段
-            `uvm_field_int(vlan_info1, UVM_ALL_ON)
-            `uvm_field_int(vlan_info2, UVM_ALL_ON)
-            `uvm_field_int(vlan_info3, UVM_ALL_ON)
-            `uvm_field_int(vlan_info4, UVM_ALL_ON)
-        end                                            // [5] 条件结束
-        `uvm_field_int      (ether_type, UVM_ALL_ON)   // [6] 登记 ether_type
-        `uvm_field_array_int(payload,    UVM_ALL_ON)   // [7] 登记 payload（动态数组用 array 宏）
-        `uvm_field_int      (crc,        UVM_ALL_ON)   // [8] 登记 crc
-        `uvm_field_int(is_vlan, UVM_ALL_ON | UVM_NOPACK) // [9] 控制开关：全自动但 NOPACK（不进数据流）
-    `uvm_object_utils_end                              // [10] 结束字段登记
-endclass
-```
-普通帧： `assert(tr.randomize() with { is_vlan == 0; });` VLAN 帧： `assert(tr.randomize() with { is_vlan == 1; });` 优点：
-
-- print 时字段语义明确。
-- compare 失败能定位具体 VLAN 字段。
-- pack 时普通帧不会携带 VLAN 字段。
-
-注意：
-
-- 条件字段结构增加了宏展开复杂度。
-- pack 与 unpack 两侧必须对 `is_vlan` 有一致认知。
-- unpack 前需要知道当前包是否包含 VLAN 字段。
-
----
-
-## 3.4 UVM 中打印信息的控制
-UVM report 机制把日志分成三个正交维度：
+同一个用例里，driver 每发一个字节都打日志，scoreboard 只在包不匹配时才报错。要让日志既能帮助定位，又不会淹没真正的错误，可以分别设置三项属性。
 
 | 维度 | 回答的问题 |
 |------|------------|
@@ -822,7 +674,9 @@ UVM report 机制把日志分成三个正交维度：
 | action | 消息出现后执行什么行为（打印/计数/退出） |
 
 另外还可以按 ID、component 路径和日志文件进行控制。
+
 ### 3.4.1 设置打印信息的冗余度阈值
+
 **verbosity 等级**
 
 | 级别 | 数值 |
@@ -834,94 +688,64 @@ UVM report 机制把日志分成三个正交维度：
 | `UVM_FULL` | 400 |
 | `UVM_DEBUG` | 500 |
 
-显示规则：
-```text
-消息 verbosity <= 当前阈值 -> 显示
-消息 verbosity > 当前阈值  -> 不显示
-```
-默认阈值通常为 `UVM_MEDIUM`。 因此 LOW 和 MEDIUM 显示，HIGH 通常不显示。
-
-```text
-uvm_info(..., UVM_LOW)    -> 100 ≤ 200 -> 显示 ✅
-uvm_info(..., UVM_MEDIUM) -> 200 ≤ 200 -> 显示 ✅
-uvm_info(..., UVM_HIGH)   -> 300 > 200 -> 不显示 ❌（这就是为什么 HIGH 日志"看不见"）
-```
+打印一条普通的 INFO 消息时，消息的 verbosity 要小于或等于当前阈值。默认阈值 `UVM_MEDIUM` 为 200，`UVM_LOW` 和 `UVM_MEDIUM` 能通过，`UVM_HIGH` 会被过滤。通过阈值后，还要看消息动作是否包含 `UVM_DISPLAY`。
 
 **查询当前阈值**
+
 ```systemverilog
 int level;
 level = env.i_agt.drv.get_report_verbosity_level();  // 查 driver 当前的阈值
 ```
-`get_report_verbosity_level()` = "我现在阈值是多少？" ，返回一个整数（100/200/300...）。
 
-**只设置单个 component**
+**只想看某一个 driver 的详细日志**
 
-`env.i_agt.drv.set_report_verbosity_level(UVM_HIGH);`
+在 test 里调用 `env.i_agt.drv.set_report_verbosity_level(UVM_HIGH);`，这个 driver 的详细消息就可以显示。旁边的 sequencer 和 monitor 仍用各自的设置。
 
-只影响 driver 一个组件。agent 里的 sqr、mon 不受影响。
+**整组 agent 都要打印**
 
-**递归设置 component 子树（set + _hier）**
-`env.i_agt.set_report_verbosity_level_hier(UVM_HIGH);` 影响：
-
-- i_agt。
-- i_agt.sqr。
-- i_agt.drv。
-- i_agt.mon。
-- 其他后代结点。
+用 `env.i_agt.set_report_verbosity_level_hier(UVM_HIGH);` 可以把设置递归到已有的子组件，包括 `sqr`、`drv` 和 `mon`。
 
 **按 ID 设置 verbosity**
+
 ```systemverilog
 env.i_agt.drv.set_report_id_verbosity(
     "DRV_DATA",
     UVM_HIGH
 );
 ```
-只调整该 component 中 ID 为 `DRV_DATA` 的消息阈值。 递归版本：
+
+上一段只改变这个 driver 中 `DRV_DATA` 这一类消息的阈值。若还要看同一 agent 中其他组件用这个 ID 发出的消息，可以使用对应的递归方法。
+
 ```systemverilog
 env.i_agt.set_report_id_verbosity_hier(
     "DRV_DATA",
     UVM_HIGH
 );
 ```
+
 **命令行设置（不改代码）**
-`<sim_command> +UVM_VERBOSITY=UVM_HIGH`
 
-全局生效，等价于把所有组件的阈值调到 HIGH。适合临时调试：
+在仿真命令后面加 `+UVM_VERBOSITY=UVM_HIGH` 可以提高全局初始阈值。组件后面还可以根据 ID 和层次分别设置。调试完删去命令行参数，重新运行即可。
 
-- 不用改源码、不用重新编译
-- 调完去掉参数重跑就恢复默认
-- `+UVM_VERBOSITY=UVM_HIGH` 和 `+UVM_VERBOSITY=HIGH` 等价（可省略 UVM_ 前缀）
+**为什么例子里常在 connect_phase 设置？**
 
-**为什么常在 connect_phase 设置**
-
-因为设置的目标组件可能还没创建出来：
-
-```text
-build_phase：组件被创建（drv、mon 诞生）
-connect_phase：所有组件已创建完毕 ✅ 可以按路径访问
-```
-
-- `env.i_agt.drv.set_report_verbosity_level(...)` 这类写法要通过路径访问后代组件（先点 env，再点 i_agt，再点 drv）→ 这些组件必须已经存在 → 最早只能在 connect_phase 或之后设置。
-
-- 如果只设置当前组件自己（比如在 test 里 `set_report_verbosity_level(...)`，不访问别人），可以更早（build_phase 就能做）。
+在 `test.build_phase` 里刚创建完 `env` 时，`env.build_phase` 还没有执行，沿 `env.i_agt.drv` 访问下去很可能遇到空句柄。进入 `connect_phase` 后，子组件都已经创建好。若只是设置 test 自己的打印阈值，则不用等到连接阶段。
 
 ### 3.4.2 重载打印信息的严重性
-UVM 常见 severity：
 
-- `UVM_INFO`。
-- `UVM_WARNING`。
-- `UVM_ERROR`。
-- `UVM_FATAL`。
+假如第三方 VIP 把协议违规报告成 `UVM_WARNING`，但这个项目要求把它当成错误，怎样保留 VIP 原来的代码？可以在外面调整报告的严重程度。
 
-可把某种 severity 重载为另一种。
 ```systemverilog
 env.i_agt.drv.set_report_severity_override(
     UVM_WARNING,                 // 原严重性
     UVM_ERROR                    // 新严重性
 );
 ```
-作用：driver 内所有 warning 按 error 处理——打印成 error、计入 error 计数、可能触发退出逻辑。
+
+这样 driver 里的所有 warning 都按 error 处理。如果只想改协议违规这一类，就把 ID 也带上。
+
 **按 severity + ID 重载**
+
 ```systemverilog
 env.i_agt.drv.set_report_severity_id_override(
     UVM_WARNING,
@@ -929,209 +753,67 @@ env.i_agt.drv.set_report_severity_id_override(
     UVM_ERROR
 );
 ```
-只重载特定 ID 的 warning。
-**命令行重载**
-`+uvm_set_severity=<component>,<id>,<old_severity>,<new_severity>` 示例： `+uvm_set_severity="uvm_test_top.env.i_agt.drv,DRV_PROTOCOL,UVM_WARNING,UVM_ERROR"` 所有 ID 可使用 `_ALL_`。
 
-三种重载粒度：
+相同的设置也能从命令行传入。下面只把目标 driver 的 `DRV_PROTOCOL` 警告改成错误，其他 ID 的警告保持原样。
 
-| 方法 | 影响范围 | 代码 |
-|------|----------|------|
-| 整体重载 | driver 里所有 warning | `set_report_severity_override(UVM_WARNING, UVM_ERROR)` |
-| 按 severity+ID 重载 | 只重载 ID 为 "DRV_PROTOCOL" 的 warning | `set_report_severity_id_override(UVM_WARNING, "DRV_PROTOCOL", UVM_ERROR)` |
-| 命令行重载 | 全局，不改码 | `+uvm_set_severity=组件,ID,旧,新` |
+```text
++uvm_set_severity=uvm_test_top.env.i_agt.drv,DRV_PROTOCOL,UVM_WARNING,UVM_ERROR
+```
 
-**使用场景**
+要覆盖所有 ID，可以把第二项换成 `_ALL_`。降低严重级别之前，先确认这些消息不会影响测试是否通过。
 
-- 第三方 VIP 把项目必须禁止的情况仅报告为 warning。
-- 某项 warning 在当前项目中实际意味着测试失败。
-- 临时降低已知、无害消息的严重性。
+### 3.4.3 UVM_ERROR到达一定数量结束仿真
 
-不要随意把真正错误降级，否则回归结果可能出现假通过。
-### 3.4.3 UVM_ERROR 到达一定数量结束仿真
-大量 error 出现后继续运行可能只会产生重复日志。 设置最大退出计数：
+同一个错误如果每拍都报一次，后面的日志很快就看不清了。下面把整个仿真的退出阈值设为 5。
+
 ```systemverilog
 function void base_test::build_phase(uvm_phase phase);
+    uvm_report_server srv;
     super.build_phase(phase);
     env = my_env::type_id::create("env", this);
-    set_report_max_quit_count(5); // 第 5 次计数事件后结束仿真
+    srv = uvm_report_server::get_server();
+    srv.set_max_quit_count(5);
 endfunction
 ```
-查询：
+
+要确认设置是否生效，可以从同一个报告服务器读回。
+
 ```systemverilog
+uvm_report_server server;
 int limit;
-limit = get_report_max_quit_count();
+server = uvm_report_server::get_server();
+limit = server.get_max_quit_count();
 ```
-教材部分版本接口名称可能显示为 `get_max_quit_count`；使用时以项目 UVM 版本定义为准。 阈值为 0 通常表示不因计数达到上限而退出。
+
+最大退出计数为 0 时不按次数退出。这个阈值看的是带 `UVM_COUNT` 动作的报告。比如把某一类 warning 也设为计数，三条这样的 warning 加两条默认 error 就可以达到阈值 5。
 
 **命令行设置**
 
-`+UVM_MAX_QUIT_COUNT=6,NO` 含义：
-
-- 退出阈值为 6。
-- NO 表示后续设置不允许覆盖该值。
+`+UVM_MAX_QUIT_COUNT=6,NO` 把阈值设为 6，第二项 `NO` 表示后续调用不能再覆盖它。
 
 ### 3.4.4 设置计数的目标
-report 消息出现后执行什么操作，由 action 决定。 默认 `UVM_ERROR` 通常包含 `UVM_COUNT`。
 
-**方法一：按 severity 设置（整个组件内所有 warning）**
-
-```systemverilog
-env.i_agt.drv.set_report_severity_action(
-    UVM_WARNING,              // 针对 severity=warning 的消息
-    UVM_DISPLAY | UVM_COUNT   // 行为：打印 + 计数
-);
-```
-
-效果：driver 里**所有 warning** 变成"打印 + 计数"（原来只有打印）。
-
-递归版：
-```systemverilog
-env.i_agt.set_report_severity_action_hier(
-    UVM_WARNING,
-    UVM_DISPLAY | UVM_COUNT
-);
-// 带 _hier：i_agt 整个子树的所有 warning 都计数
-```
-记忆规律又来了：**`_hier` = 递归到子树**。
-
-**方法二：按 ID 设置（只针对某个标签）**
-
-```systemverilog
-env.i_agt.drv.set_report_id_action(
-    "DRV_PROTOCOL",           // 针对 ID=DRV_PROTOCOL 的消息
-    UVM_DISPLAY | UVM_COUNT
-);
-```
-
-⚠️ 注意：**按 ID 设置时，这个 ID 的所有 severity（INFO/WARNING/ERROR）都采用该 action**——所以 DRV_PROTOCOL 的 info、warning、error 全部"打印 + 计数"。
-
-**方法三：按 severity + ID（最精确）**
+上一节中的“5 次”具体包括哪些消息？报告有一个 action，带 `UVM_COUNT` 的消息才会参与超限退出。默认情况下普通 error 带这个动作，warning 只显示。比如想让 driver 的协议警告也计入退出次数，可以这样设置。
 
 ```systemverilog
 env.i_agt.drv.set_report_severity_id_action(
-    UVM_WARNING,       // severity
-    "DRV_PROTOCOL",    // ID
-    UVM_DISPLAY | UVM_COUNT
+    UVM_WARNING, "DRV_PROTOCOL", UVM_DISPLAY | UVM_COUNT
 );
 ```
 
-只针对"DRV_PROTOCOL 这个 ID 的 warning"——同 ID 的 info、error 不受影响。
+假设报告服务器收到两次 error、三次 `DRV_PROTOCOL` 警告，退出计数就到了 5。其他 ID 的警告仍按默认方式处理。根据想改变的范围，还可以选择下面几种接口。
 
-**方法四：从计数中移除 error（反操作）**
+| 要改变哪些消息 | 方法 |
+|---|---|
+| driver 中的所有 warning | `set_report_severity_action` |
+| agent 及其已有子组件中的所有 warning | `set_report_severity_action_hier` |
+| 标着某个 ID 的所有级别的消息 | `set_report_id_action` |
+| 指定 ID 中某一级别的消息 | `set_report_severity_id_action` |
 
-```systemverilog
-env.i_agt.drv.set_report_severity_action(
-    UVM_ERROR,
-    UVM_DISPLAY          // 只有打印，没有 UVM_COUNT
-);
-```
+把 error 的动作改成只有 `UVM_DISPLAY`，会让它退出限次计数。报告里的错误总数是另一项统计，这条消息仍以 error 级别显示和统计。判断用例是否通过时，不能只看有没有触发提前退出。
 
-效果：error **显示但不计数** → 不会触发 3.4.3 的限次退出。
-
-⚠️ 一般不推荐！原因：
-- error 不计数 → "报错到上限自动退出"失效。
-- 回归里即使有 error 也可能显示 PASS（假通过）。
-
-**五种设置方法总结**
-
-| 方法 | 影响范围 | 函数 |
-|------|----------|------|
-| 按 severity | 组件内所有该 severity 消息 | `set_report_severity_action` |
-| 按 severity（递归） | 子树内所有该 severity | `set_report_severity_action_hier` |
-| 按 ID | 该 ID 的所有 severity | `set_report_id_action` |
-| 按 severity+ID | 该 ID 的该 severity | `set_report_severity_id_action` |
-| 移除计数 | 该 severity 不再计数 | `set_report_severity_action(sev, UVM_DISPLAY)` |
-### 3.4.5 UVM 的断点功能
-把 action 设置为 `UVM_STOP`，消息出现时进入仿真器交互调试状态。
-```systemverilog
-env.i_agt.drv.set_report_severity_action(
-    UVM_WARNING,
-    UVM_DISPLAY | UVM_STOP  // 打印 + 停下
-);
-```
-精确到 ID：
-```systemverilog
-env.i_agt.drv.set_report_severity_id_action(
-    UVM_WARNING,
-    "DRV_PROTOCOL",
-    UVM_DISPLAY | UVM_STOP
-);
-```
-
-两种设置粒度：
-
-| 方法 | 影响范围 | 代码 |
-|------|----------|------|
-| 按 severity | 所有 warning 出现就停 | `set_report_severity_action(UVM_WARNING, UVM_DISPLAY \| UVM_STOP)` |
-| 按 severity + ID | 只有 "DRV_PROTOCOL" 的 warning 出现才停 | `set_report_severity_id_action(UVM_WARNING, "DRV_PROTOCOL", UVM_DISPLAY \| UVM_STOP)` |
-
-用途：
-
-- 第一次协议错误出现时立即检查波形和调用栈。
-- 避免日志滚动后难以定位最初异常。
-- 统一不同仿真器上的 report 触发断点入口。
-
-是否真正进入可交互状态仍取决于仿真器启动方式。
-### 3.4.6 将输出信息导入文件中
-**按 severity 分文件**
-```systemverilog
-UVM_FILE info_log;
-UVM_FILE error_log;
-function void base_test::connect_phase(uvm_phase phase);
-    super.connect_phase(phase);
-    info_log  = $fopen("info.log",  "w");
-    error_log = $fopen("error.log", "w");
-    env.i_agt.drv.set_report_severity_file(
-        UVM_INFO,
-        info_log
-    );
-    env.i_agt.drv.set_report_severity_file(
-        UVM_ERROR,
-        error_log
-    );
-    // UVM_LOG 必须出现在 action 中，消息才写入指定文件
-    env.i_agt.drv.set_report_severity_action(
-        UVM_INFO,
-        UVM_DISPLAY | UVM_LOG
-    );
-    env.i_agt.drv.set_report_severity_action(
-        UVM_ERROR,
-        UVM_DISPLAY | UVM_COUNT | UVM_LOG
-    );
-endfunction
-```
-只设置 file 而不加入 `UVM_LOG`，不会得到预期文件输出。
-**按 ID 分文件**
-```systemverilog
-env.i_agt.drv.set_report_id_file(
-    "DRV_DATA",
-    driver_log
-);
-env.i_agt.drv.set_report_id_action(
-    "DRV_DATA",
-    UVM_DISPLAY | UVM_LOG
-);
-```
-**按 severity + ID 分文件**
-```systemverilog
-env.i_agt.drv.set_report_severity_id_file(
-    UVM_WARNING,
-    "DRV_PROTOCOL",
-    warning_log
-);
-```
-**关闭日志文件**
-```systemverilog
-function void base_test::final_phase(uvm_phase phase);
-    super.final_phase(phase);
-    if (info_log)
-        $fclose(info_log);
-    if (error_log)
-        $fclose(error_log);
-endfunction
-```
 ### 3.4.7 控制打印信息的行为
+
 **action 类型**
 
 | action | 行为 |
@@ -1144,7 +826,8 @@ endfunction
 | `UVM_CALL_HOOK` | 调用 report hook |
 | `UVM_STOP` | 停止并进入交互模式 |
 
-action 是位掩码，可以组合： `UVM_DISPLAY | UVM_COUNT | UVM_LOG`= "打印 + 计数 + 写文件" 三个行为同时做。
+动作可以用按位或组合。`UVM_DISPLAY | UVM_COUNT | UVM_LOG` 表示在终端显示、计入退出次数，同时写入已配置的日志文件。
+
 **默认行为**
 
 | severity | 典型默认 action |
@@ -1155,55 +838,49 @@ action 是位掩码，可以组合： `UVM_DISPLAY | UVM_COUNT | UVM_LOG`= "打�
 | UVM_FATAL | UVM_DISPLAY + UVM_EXIT |
 
 **完全关闭某类信息**
+
 ```systemverilog
 env.i_agt.drv.set_report_severity_action(
     UVM_INFO,
     UVM_NO_ACTION
 );
 ```
-与提高 verbosity 阈值不同，NO_ACTION 从行为层面关闭信息。
+
+`UVM_NO_ACTION` 取消了动作。这时即使提高 verbosity，driver 的 INFO 也不会重新显示。
+
 **report 控制函数命名规律**
-`set_report_<severity/id/severity_id>_<verbosity/action/file>` 若函数名以 `_hier` 结尾，通常表示递归应用到 component 子树。 严重性 override 并非所有场景都提供 hier 版本，使用时查当前 UVM API。
+
+查接口时可以从要匹配的范围入手。只关心一类消息就按 ID 设置，只关心其中的 warning 就同时指定 ID 和严重性。
 
 ---
 
-## 3.5 config_db 机制
-config_db 用于在 UVM component 层次中传递配置。 典型配置：
+## 3.5 config_db机制
 
-- virtual interface。
-- active/passive 模式。
-- 整数阈值。
-- 字符串路径。
-- 枚举模式。
-- config object。
-- default sequence wrapper。
+回到前导字节数。两个 driver 的类定义完全相同，却可以在一条线上发 7 个前导字节，另一条线上发 100 个。`config_db` 用组件路径把值交给指定实例，既能传这样的整数，也能传虚接口、配置对象或默认 sequence 的类型。
 
-### 3.5.1 UVM 中的路径
+### 3.5.1 UVM中的路径
+
 **获取完整路径**
+
 ```systemverilog
 function void my_driver::build_phase(uvm_phase phase);
     super.build_phase(phase);
     `uvm_info("PATH", get_full_name(), UVM_LOW)
 endfunction
 ```
-`get_full_name()` = "我在树上的完整地址是什么？" 会返回从根到自己的整条路径，
 
-可能输出： `uvm_test_top.env.i_agt.drv`
+假设日志打印出 `uvm_test_top.env.i_agt.drv`。路径最后的 `drv` 从哪里来？
 
 **路径由实例名决定**
+
 `drv = my_driver::type_id::create("driver", this);` 变量名仍是 `drv`，但路径最后一段是 `driver`。
+
 ```text
 变量访问：i_agt.drv
 UVM 路径：uvm_test_top.env.i_agt.driver
 ```
-推荐让变量名和实例名一致： `drv = my_driver::type_id::create("drv", this);` 这样代码和日志更容易对应。
 
-| | 是什么 | 出现在哪 |
-|---|---|---|
-| 变量名 `drv` | class 里的成员变量 | 代码访问（`drv.xxx`） |
-| 实例名 `"driver"` | create 时传的字符串 | UVM 路径 / 日志 / config_db |
-
-create 传的字符串才是路径的一部分——**变量叫什么不影响路径**。
+如果把创建语句改成 `drv = my_driver::type_id::create("drv", this);`，代码里的变量名和日志里的实例名就对上了。
 
 **uvm_top 的名字通常不显示**
 
@@ -1214,87 +891,82 @@ create 传的字符串才是路径的一部分——**变量叫什么不影响�
 显示路径：uvm_test_top.env.i_agt.drv     ← uvm_top 被省略了
 ```
 
-所以 config_db 写绝对路径时：
+给这个实例配置接口，路径中要使用 `create` 指定的实例名。
 
 ```systemverilog
-// ✅ 正确写法：从 uvm_test_top 开始
-uvm_config_db#(...)::set(null, "uvm_test_top.env.i_agt.drv", "vif", input_if);
-
-// ❌ 不用写 __top__ 之类的前缀
-```
-
-原因：`uvm_top` 是 UVM 框架自己的根，固定不变；`uvm_test_top` 才是你的测试起点，路径写它就够了。
-
-### 3.5.2 set 与 get 函数的参数
-**set**
-```systemverilog
-uvm_config_db#(int)::set(
-    this,                         // [1] 起始上下文
-    "env.i_agt.drv",              // [2] 相对 this 的目标路径
-    "pre_num",                    // [3] 字段键名
-    100                           // [4] 配置值
+uvm_config_db#(virtual my_if)::set(
+    null, "uvm_test_top.env.i_agt.drv", "vif", input_if
 );
 ```
-四个参数：
 
-| 参数 | 含义 | 类比 |
-|------|------|------|
-| 1 | context component | 寄件人所在位置 |
-| 2 | 相对 context 的实例路径 | 收件地址 |
-| 3 | field name/key | 包裹上的标签 |
-| 4 | value | 包裹内容 |
+根组件本身的完整名字为空字符串，所以 `uvm_top` 不出现在这些路径里。
 
-参数 1 与参数 2 **联合**确定目标范围——`this`（test）+ `"env.i_agt.drv"` = "从 test 出发，往下找到 env.i_agt.drv"。
+### 3.5.2 set与get函数的参数
+
+**set**
+
+```systemverilog
+uvm_config_db#(int)::set(
+    this,                         // 起始上下文
+    "env.i_agt.drv",              // 相对 this 的目标路径
+    "pre_num",                    // 字段键名
+    100                           // 配置值
+);
+```
+
+| 参数 | 本例取值 | 作用 |
+|---|---|---|
+| cntxt | `this` | 从当前 test 出发 |
+| inst_name | `"env.i_agt.drv"` | 指定接收配置的 driver |
+| field_name | `"pre_num"` | 这次要设置的字段名 |
+| value | `100` | 写入的前导字节数 |
+
+把前两个参数拼起来，就得到 `uvm_test_top.env.i_agt.drv`。
+
 **get**
+
 ```systemverilog
 int pre_num;
 if (!uvm_config_db#(int)::get(
-        this,                     // [1] 当前 driver
-        "",                       // [2] 当前实例自身
-        "pre_num",                // [3] 必须与 set 的 key 一致
-        pre_num                   // [4] 写入此变量
+        this,                     // 当前 driver
+        "",                       // 当前实例自身
+        "pre_num",                // 必须与 set 的 key 一致
+        pre_num                   // 写入此变量
     )) begin
     `uvm_fatal("NO_CFG", "pre_num was not configured")
 end
 ```
-get 的第二个参数 `""` 表示"当前实例自身"（不用往上找别人）。get 有返回值：1=成功，0=失败，所以用 `if (!get(...))` 检查，失败通常 `uvm_fatal`（配置没到位，平台跑不了）。
-**set/get 必须匹配的内容**
 
-| 项目 | 要求 | 对不上会怎样 |
-|------|------|--------------|
-| 参数化类型 | 必须兼容，例如两边都用 int | get 返回 0（类型不同=另一个柜子） |
-| 路径 | set 的目标必须覆盖 get 所在实例 | 收不到（除非 set 是 get 祖先前缀） |
-| field name | 字符串必须一致 | get 返回 0 |
-| 时间 | get 之前必须已有有效 set | 取不到（先寄后收） |
+`get` 的第二个参数写 `""`，表示在当前组件自身的路径上匹配。找到配置就返回 1，并通过第四个参数写回结果。接收值的局部变量可以改名，查找用的字符串 `"pre_num"` 要与设置时一致。
 
-**四个条件任一不满足 → get 失败**。
+| 检查项 | 典型失配 |
+|---|---|
+| 参数化类型 | 一端是 `#(int)`，另一端用不同的类型特化 |
+| 实例路径 | 只给 `env.i_agt` 设置，实际却在 `env.i_agt.drv` 读取。精确路径不会自动覆盖后代 |
+| 字段名 | 设置时用 `pre_num`，读取时拼成 `pre_number` |
+| 调用时间 | driver 第一次读取时，test 尚未执行相应的设置 |
 
-get 第四个变量名不必与 field name 相同，但保持同名更易维护。
+这里把缺少配置当成致命错误。如果允许用默认值，可以像 3.5.3 节那样在查找失败后赋值。
+
 **null 等价于 uvm_root::get()**
-在 top_tb 中没有 `this` component（module 不是 component），可写：
-```systemverilog
-uvm_config_db#(virtual my_if)::set(
-    null,                            // [1] context：top_tb 没有 this，用 null
-    "uvm_test_top.env.i_agt.drv",    // [2] 完整路径（从 uvm_test_top 开始）
-    "vif",                           // [3] 字段名
-    input_if                         // [4] 配置值：真实 interface 实例
-);
-```
-可以理解为：
-```systemverilog
-uvm_config_db#(virtual my_if)::set(
-    uvm_root::get(),                 // [1] null 的等价写法：全局根
-    "uvm_test_top.env.i_agt.drv",    // [2] 完整路径（从 uvm_test_top 开始）
-    "vif",                           // [3] 字段名
-    input_if                         // [4] 配置值：真实 interface 实例
-);
-```
-规律：
 
-- 有 `this` 的组件（test/env/driver）→ context 用 this，路径写**相对路径**。
-- 没 `this` 的 module（top_tb）→ context 用 null，路径写**完整路径**（从 uvm_test_top 开始）。
+在 `top_tb` 中没有作为上下文的组件句柄，这时可以从根组件写完整路径。
+
+```systemverilog
+uvm_config_db#(virtual my_if)::set(
+    null,                            // context：top_tb 没有 this，用 null
+    "uvm_test_top.env.i_agt.drv",    // 完整路径（从 uvm_test_top 开始）
+    "vif",                           // 字段名
+    input_if                         // 配置值：真实 interface 实例
+);
+```
+
+第一个参数传 `null` 时，类库从 `uvm_root::get()` 开始。上例中的路径已经从 `uvm_test_top` 写起，所以不必再加一层根节点的名字。
+
 **灵活拆分 context 和相对路径**
-以下目标可表示同一个 driver：
+
+下面两条语句都写在 test 中，假设 `env` 已经创建。它们的出发点不同，最终指向同一个 driver。
+
 ```systemverilog
 // 从 test 出发
 uvm_config_db#(int)::set(
@@ -1311,38 +983,42 @@ uvm_config_db#(int)::set(
     100
 );
 ```
-两条路径指向同一个 driver——context 不同，相对路径就不同（env 出发少走一级：env → i_agt → drv），但最终目标一致。
 
-推荐选择最清晰、最符合当前代码层次的写法：在 env 里就用 env 出发，在 test 里就用 test 出发。
-### 3.5.3 省略 get 语句
-component 字段使用 field automation 注册后，`super.build_phase` 可自动应用同名配置。
+把上下文从 test 换成 env，路径就少写一段 `env.`。在构建期，上下文还影响设置的优先级，这一点在 3.5.4 节会看到。
+
+### 3.5.3 省略get语句
+
+教材在 UVM 1.1d 下还演示了一种自动应用配置的方式。把前导字节数的初值设为 3，在调用父类 `build_phase` 前后各打印一次，观察值在哪里变化。
+
 ```systemverilog
 class my_driver extends uvm_driver #(packet);
     int pre_num;
-    `uvm_component_utils_begin(my_driver)          // [1] 条件[1]：begin/end 版注册宏
-        `uvm_field_int(pre_num, UVM_ALL_ON)        // [2] 条件[2]：字段登记
+    `uvm_component_utils_begin(my_driver)          // 条件[1]：begin/end 版注册宏
+        `uvm_field_int(pre_num, UVM_ALL_ON)        // 条件[2]：字段登记
     `uvm_component_utils_end
     function new(string name = "my_driver",
                  uvm_component parent = null);
         super.new(name, parent);
-        pre_num = 3;                               // [3] 本地默认值（super 前）
+        pre_num = 3;
     endfunction
     function void build_phase(uvm_phase phase);
         `uvm_info(
             "CFG",
-            $sformatf("before super: pre_num=%0d", pre_num),   // [4] super 前打印：3
+            $sformatf("before super: pre_num=%0d", pre_num),   // super 前打印：3
             UVM_LOW
         )
-        super.build_phase(phase);                  // [5] 条件[3]：super 自动 get 同名配置，覆盖 pre_num
+        super.build_phase(phase);                  // 条件[3]：super 自动 get 同名配置，覆盖 pre_num
         `uvm_info(
             "CFG",
-            $sformatf("after super: pre_num=%0d", pre_num),    // [6] super 后打印：100
+            $sformatf("after super: pre_num=%0d", pre_num),    // super 后打印：100
             UVM_LOW
         )
     endfunction
 endclass
 ```
-test 中仍要 set：
+
+即使由父类自动应用配置，test 仍然要设置目标字段。
+
 ```systemverilog
 uvm_config_db#(int)::set(
     this,
@@ -1351,31 +1027,24 @@ uvm_config_db#(int)::set(
     100
 );
 ```
-**自动 get 的三个条件**
 
-1. component 使用 begin/end 版本的注册宏。
-2. 字段使用对应的 `uvm_field_*` 宏注册。
-3. `super.build_phase(phase)` 被调用。
-4. set 的 field name 与成员变量名一致。
+自动配置要走到父类的配置处理，字段也要登记，配置名、目标路径和类型都要匹配。不同版本对自动应用配置的支持有差异。实际写代码时，如果想区分“没有人设置”和“有人故意设成 0”，可以显式读取。下面的写法与前面的自动配置择一使用，`set` 和 `get` 都用 `#(int)`。
 
-set 不能省略。
-**工程建议**
-虽然自动配置写法短，但显式 get 往往更清楚：
 ```systemverilog
 if (!uvm_config_db#(int)::get(this, "", "pre_num", pre_num))
     pre_num = 3;
 ```
-显式 get 的优势：
 
-- 能检查返回值。
-- 能清楚表达必选配置还是可选配置。
-- 不依赖 field automation 隐式行为。
-- 调试更直接。
+`get` 的返回值表示是否找到匹配项。配置为 0 时，返回值仍然是 1，`pre_num` 保留 0。只有查找失败时才会回到 3。
 
 ### 3.5.4 跨层次的多重设置
-同一个目标字段可能被多个层次 set。 在 build 阶段，UVM 主要按“设置者的层次”决定优先级。
+
+同一个目标字段可能被多个层次 set。在 build 阶段，UVM 主要按“设置者的层次”决定优先级。
+
 **高层设置优先**
-test 设置：
+
+假设 test 先把值设为 999。
+
 ```systemverilog
 uvm_config_db#(int)::set(
     this,
@@ -1384,7 +1053,9 @@ uvm_config_db#(int)::set(
     999
 );
 ```
-env 设置：
+
+接着执行 env 的 `build_phase`，它用自己的路径把值设为 100。
+
 ```systemverilog
 uvm_config_db#(int)::set(
     this,
@@ -1393,30 +1064,24 @@ uvm_config_db#(int)::set(
     100
 );
 ```
+
 driver 通常得到 999，因为 test 的设置层次高于 env。
+
 ```text
 uvm_test_top     高层，优先级高
 └── env          低一层
     └── i_agt
         └── drv
 ```
-**为什么高层设置优先**
-可复用 env 可能自带默认配置。 具体 test 必须能覆盖 env 默认值，而不修改 env 源码。 因此：
 
-- env 提供默认策略。
-- base_test 提供项目公共配置。
-- 具体 test 提供场景级覆盖。
+这一规则让 test 可以改动可复用环境提供的默认值。若 test 和 env 都以根作上下文，并且都填写相同的完整路径，两个设置的层级优先级就相同。此时 env 后写入的 100 会生效。
 
-**context 被写成 root 时会发生什么**
-如果 test 和 env 都用 `uvm_root::get()` 作为 context，它们在资源层次上看起来来自同一高层。 此时更可能由**写入时间**决定结果。 build_phase 自顶向下：
-```text
-test build 先执行
-env build 后执行
-```
-env 后写入的值可能覆盖 test 的值。 所以教材建议：
-在 component 内调用 set 时，第一参数尽量使用 this；只有无法获得 component this 的 top_tb 才使用 null/root。
+因此在组件内部，从 `this` 出发写相对路径，既能保留层级关系，也能在环境换了上级后继续使用。
+
 ### 3.5.5 同一层次的多重设置
+
 当两次 set 来自同一层次时，通常**后写入者生效**。
+
 ```systemverilog
 uvm_config_db#(int)::set(
     this, "env.i_agt.drv", "pre_num", 100
@@ -1425,10 +1090,16 @@ uvm_config_db#(int)::set(
     this, "env.i_agt.drv", "pre_num", 109
 );
 ```
+
 最终通常得到 109。
+
 **base_test 默认值 + 子 test 覆盖**
+
 ```systemverilog
 class base_test extends uvm_test;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
         // 绝大多数测试使用的默认值
@@ -1441,9 +1112,14 @@ class base_test extends uvm_test;
     endfunction
 endclass
 ```
-特殊测试：
+
+特殊用例先执行父类的设置，再用同一个 `this` 写入 100。
+
 ```systemverilog
 class long_preamble_test extends base_test;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     function void build_phase(uvm_phase phase);
         super.build_phase(phase); // 先执行默认 set
         // 同层次、后执行，覆盖默认值
@@ -1456,64 +1132,15 @@ class long_preamble_test extends base_test;
     endfunction
 endclass
 ```
-这个模式可以避免在大量 test 中重复公共 set。
-**多重设置优先级速记**
 
-| 情况 | 通常优先规则 |
-|------|--------------|
-| build 阶段跨层次 | 越靠近根的设置越优先 |
-| 同一层次重复设置 | 后写入优先 |
-| 都伪装成 root context | 层次差异消失，时间更关键 |
+两次 `set` 虽然写在父类和子类里，执行时 `this` 都指向同一个 test 实例，所以第二次的 100 生效。要分清类的继承层次和组件树的层次。
 
-实际项目遇到复杂组合时，应使用 trace 验证，而不是只凭记忆。
-### 3.5.6 非直线的设置与获取
-**直线设置**
-祖先 component 给后代设置： `test -> env -> agent -> driver` 例如 test 设置 driver。
-**非直线设置**
-兄弟分支给另一分支设置：
-```text
-env
-├── scoreboard  --set--> driver
-└── agent
-    └── driver
-```
-示例：
-```systemverilog
-uvm_config_db#(int)::set(
-    get_parent(),                 // scoreboard 的 parent 是 env（先爬到共同祖先）
-    "i_agt.drv",                  // 再从 env 往下指到 driver
-    "pre_num",
-    200
-);
-```
-原理：scoreboard 用 `get_parent()` 先拿到共同祖先 env，再以 env 为 context 指到 `i_agt.drv`——绕了一圈实现"兄弟间传递"。
+以上优先级规则讲的是 build 阶段。build 之后新写入的设置使用默认优先级，后写的设置可以覆盖之前的设置。已经读到局部变量里的整数不会自动跟着改变，还要再次调用 `get`。
 
-风险：
+### 3.5.7 config_db机制对通配符的支持
 
-- 同级 component 的 build_phase 顺序不应作为设计依赖。
-- driver get 时，scoreboard 的 set 可能尚未执行。
-- 平台结构耦合变强。
+如果输入 monitor 和 driver 要共享同一套接口，先把两个目标的完整路径写出来。
 
-> **建议**：避免非直线 set，把配置集中放在 test、env 或 config object。
-**非直线获取**
-model 想读取本来设置给 driver 的配置：
-```systemverilog
-int drv_pre_num;
-void'(uvm_config_db#(int)::get(
-    get_parent(),                 // 从 env 出发
-    "i_agt.drv",
-    "pre_num",
-    drv_pre_num
-));
-```
-非直线 get 可减少重复 set，但也让 model 依赖 driver 路径。 更可维护的方案往往是：
-
-- 创建共享 config object。
-- 同时把 config object 传给 driver 和 model。
-- 或由 env 读取一次，再显式分配给相关组件。
-
-### 3.5.7 config_db 机制对通配符的支持
-完整路径设置：
 ```systemverilog
 uvm_config_db#(virtual my_if)::set(
     null,
@@ -1528,46 +1155,24 @@ uvm_config_db#(virtual my_if)::set(
     input_if
 );
 ```
-使用通配符：
+
+两个实例都在输入 agent 下面，可以把最后一级换成 `*`。
+
 ```systemverilog
 uvm_config_db#(virtual my_if)::set(
     null,
-    "uvm_test_top.env.i_agt*",  // "i_agt*" 匹配 i_agt 及其所有后代
+    "uvm_test_top.env.i_agt.*",
     "vif",
     input_if
 );
 ```
-这可同时覆盖 input agent 下的 driver 和 monitor。
-**通配符的优点**
 
-- 减少重复 set。
-- 便于给整个 agent 子树传同一配置。
-- 对规则且稳定的层次较方便。
+这个通配符同时覆盖 `i_agt.drv` 和 `i_agt.mon`。保留 `i_agt` 后面的点很重要。若写 `i_agt*`，以后多加的 `i_agt2.drv` 也会匹配，两个输入口就可能接到同一个接口。
 
-**通配符的风险**
-
-- 可能意外匹配新加入的 component。
-- 阅读代码时不清楚真实接收者。
-- 重构命名后匹配范围可能变化。
-- 多个通配符配置叠加后优先级难判断。
-- 调试 config 泄漏更加困难。
-
-推荐与不推荐的写法对比：
-
-```systemverilog
-// ✅ 推荐：保留稳定前缀
-"uvm_test_top.env.i_agt*"
-
-// ❌ 不推荐：前缀太宽
-"*i_agt*"
-```
-
-- `"uvm_test_top.env.i_agt*"`：从根开始写，只有末尾是通配 → 匹配范围可控。
-- `"*i_agt*"`：通配符在开头 → 匹配范围太大，可能误伤路径中任何含 i_agt 的组件。
-
-> **原则**：通配符要尽可能保留稳定的路径前缀——前缀越具体，误伤越少。
 ### 3.5.8 check_config_usage
-config_db 路径是字符串。 拼写错误仍是合法字符串，编译器不会报错。 例如：
+
+下面把路径里的 `i_agt` 误写成了 `i_atg`。两者都是合法的字符串，编译器不会替我们检查组件是否存在。
+
 ```systemverilog
 uvm_config_db#(int)::set(
     this,
@@ -1576,42 +1181,32 @@ uvm_config_db#(int)::set(
     7
 );
 ```
-driver 永远读不到该值（路径对不上），但 set 本身不报错（字符串 "env.i_atg.drv" 是合法的，编译器不会检查它指向哪里）。
+
+这条设置找不到对应的 driver。如果读取失败时回退到默认值，仿真还能继续，帧的前导字节数却与预期不同。
+
 **检查写入但未读取的配置**
+
 ```systemverilog
 function void my_test::connect_phase(uvm_phase phase);
     super.connect_phase(phase);
     check_config_usage();           // 检查：有没有写了没人读的配置？
 endfunction
 ```
-为什么放在 connect_phase：
 
-- 大多数普通配置已在 build_phase get。
-- build 已结束，可以检查未消费资源。
+这里选择 `connect_phase`，因为多数配置会在构建期间读完。打算在运行阶段才读取的配置，这时也可能被列为未使用，需要结合实际读取时间判断。
 
-### 3.5.9 set_config 与 get_config
-教材还介绍了旧式的 `set/get_config_int`、`set/get_config_string` 和 `set/get_config_object`。它们在旧版本中可与相应类型的 config_db 操作互通，但支持的类型较少。
-```systemverilog
-set_config_int("env.i_agt.drv", "pre_num", 999);
-void'(get_config_int("pre_num", pre_num));
-```
-新代码优先使用参数化 config_db，它还能传递 enum、virtual interface 和自定义 config object：
-```systemverilog
-uvm_config_db#(int)::set(...);
-uvm_config_db#(int)::get(...);
-```
-命令行仍可使用 `+uvm_set_config_int` 和 `+uvm_set_config_string`；整数可带 `'b`、`'o`、`'d`、`'h` 进制前缀。
-> **版本提醒**：教材基于 UVM 1.1d；UVM 1.2 后旧式 set/get_config 已不再是推荐写法。
+### 3.5.10 config_db的调试
 
-### 3.5.10 config_db 的调试
 **print_config**
+
 ```systemverilog
 function void my_test::connect_phase(uvm_phase phase);
     super.connect_phase(phase);
     print_config(1);              // 1：递归打印子树可见配置
 endfunction
 ```
-参数：
+
+`print_config` 的第一个参数决定打印范围。
 
 | 值 | 含义 |
 |----|------|
@@ -1619,23 +1214,11 @@ endfunction
 | 1 | 递归打印整个子树 |
 
 输出可能很长，适合定位某个字段是否对目标 component 可见。
+
 **UVM_CONFIG_DB_TRACE**
-命令行： `<sim_command> +UVM_CONFIG_DB_TRACE` 它会打印 config_db set/get 的查找过程。 适合分析：
 
-- 谁写入了某个字段。
-- 哪个 component 执行了 get。
-- 最终匹配了哪条资源。
-- 通配符如何展开。
-- 多重设置中哪个值生效。
+在仿真命令中加 `+UVM_CONFIG_DB_TRACE`，筛出与 `pre_num` 有关的记录。先找到 driver 的 `get`，再向前找相应的 `set`。
 
-**推荐调试顺序**
-
-1. 在目标 component 打印 `get_full_name()`。
-2. 检查 set/get 参数化类型。
-3. 检查 field name 拼写。
-4. 检查 set 路径是否匹配真实实例名。
-5. 检查 set 是否早于 get。
-6. 调用 `check_config_usage()`。
-7. 用 `print_config(1)` 查看可见资源。
-8. 打开 `+UVM_CONFIG_DB_TRACE`。
-9. 检查是否有更高层或更晚的 set 覆盖当前值。
+- 没有 `set`，检查测试是否启动，配置语句是否晚于读取。
+- 有 `set` 却查不到，把 `get_full_name()` 和目标路径逐段对齐，检查字段名与参数化类型。
+- 查到了却读出 7 而非 100，比较两次设置的上下文、执行阶段和先后顺序。

@@ -1,28 +1,11 @@
-# SystemVerilog 第 8 章学习笔记：面向对象编程的高级技巧
-
-同一个 Generator 可以通过基类句柄生成不同类型的事务。派生类用虚方法提供各自的行为，Driver 和 Monitor 也可以在预留的回调位置执行测试指定的操作。
-
----
+# SystemVerilog 第8章 面向对象编程的高级技巧指南
 
 ## 8.1 继承简介
 
-### 8.1.1 为什么需要继承
+### 8.1.1 事务基类
 
-在验证平台中，经常先有一个“正常事务”，后来又需要在它的基础上增加错误注入、特殊约束、延迟、统计信息等功能。
-如果把所有可能行为都写进一个大类，短期看起来简单，但后续每加一种测试都要改同一个文件，维护压力很大。
-继承的作用就是：**不修改原始类，在已有类基础上增加新行为**。
-| 写法 | 思路 | 问题 |
-|------|------|------|
-| 一个超大类 | 把正常事务、错误事务、特殊约束全部塞进去 | 类越来越难读，测试之间互相影响 |
-| 合成 | 一个类中包含另一个类 | 适合“有一个”的关系，但层次可能变深 |
-| 继承 | 新类扩展旧类 | 适合“是一个”的关系，能复用基类接口 |
-BadTr 是一种 Transaction，只是多了错误注入能力，所以适合用继承。
+用 Transaction 保存报文的源地址、目的地址、八个数据字以及校验字段。为了看清方法调用关系，示例沿用 calc_crc 这个名字，用异或归约简化计算。下面的同名类是分步修改的版本。
 
----
-
-### 8.1.2 Transaction 基类
-
-事务基类保存所有事务共有的数据和方法，例如源地址、目的地址、数据、CRC、显示函数和 CRC 计算函数。
 ```systemverilog
 class Transaction;
     rand bit [31:0] src, dst, data[8];   // 随机变量
@@ -30,7 +13,7 @@ class Transaction;
 
     // virtual：允许派生类覆盖这个方法，实现多态
     virtual function void calc_crc();
-        crc = src ^ dst ^ data.xor;       // data.xor 对数组所有元素做异或归约
+        crc = src ^ dst ^ data.xor();
     endfunction
 
     // prefix 用来给日志增加前缀，例如 "DEBUG " 或层次名
@@ -40,6 +23,7 @@ class Transaction;
     endfunction
 endclass
 ```
+
 | 成员 | 作用 |
 |------|------|
 | `src`/`dst` | 事务的源地址和目的地址 |
@@ -47,13 +31,15 @@ endclass
 | `crc` | 校验字段 |
 | `calc_crc()` | 根据事务字段计算 CRC |
 | `display()` | 打印调试信息 |
-> **注意**：`calc_crc()` 和 `display()` 被声明为 `virtual`，是为了后续派生类可以覆盖它们。如果不加 `virtual`，基类句柄调用时可能无法动态调用派生类版本。
+
+后面会让 driver 始终拿着一个 `Transaction` 句柄，再传给它不同的报文对象。这里的 `virtual` 决定它调用谁的校验方法。
 
 ---
 
-### 8.1.3 扩展 Transaction：BadTr
+### 8.1.2 Transaction类的扩展
 
 BadTr 从 Transaction 派生，用来表示“带错误 CRC 的事务”。
+
 ```systemverilog
 class BadTr extends Transaction;
     rand bit bad_crc;                     // 为 1 时故意制造 CRC 错误
@@ -70,17 +56,19 @@ class BadTr extends Transaction;
     endfunction
 endclass : BadTr
 ```
+
 | 语法 | 含义 |
 |------|------|
 | `extends Transaction` | BadTr 继承 Transaction |
 | `super.calc_crc()` | 调用父类版本的 `calc_crc()` |
 | `bad_crc` | 派生类新增的错误控制字段 |
 | 覆盖 `display()` | 在原有显示基础上加入派生类信息 |
-`super` 只能调用直接父类的成员，不能写 `super.super.new()` 这种跨层调用。
+
+通过 `super.calc_crc()` 复用父类计算，随后才判断是否翻转结果。比如原校验值为 00000055，bad_crc 为 1 时变为 FFFFFFAA。
 
 ---
 
-### 8.1.4 OOP 术语对照
+### 8.1.3 更多的OOP术语
 
 | 术语 | 英文 | 含义 |
 |------|------|------|
@@ -94,36 +82,35 @@ endclass : BadTr
 
 ---
 
-### 8.1.5 派生类构造函数
+### 8.1.4 扩展类的构造函数
 
-如果基类构造函数带参数，派生类必须显式定义构造函数，并且第一行调用 `super.new(...)`。
+创建派生类对象时，需要先完成基类部分的构造。若基类构造函数有必须传入的参数，可以在派生类构造函数开头用 `super.new(...)` 把参数交给父类。
+
 ```systemverilog
 class Base1;
-    int var;                             // 父类中需要初始化的数据
+    int value;
 
-    function new(input int var);
-        this.var = var;                  // this.var 是成员变量，var 是形参
+    function new(input int value);
+        this.value = value;
     endfunction
 endclass
 
 class Extended extends Base1;
-    function new(input int var);
-        super.new(var);                  // 必须是第一行
+    function new(input int value);
+        super.new(value);
         // 这里再写派生类自己的初始化
     endfunction
 endclass
 ```
-| 情况 | 规则 |
-|------|------|
-| 基类 `new()` 无参数 | 派生类可以不显式调用 |
-| 基类 `new()` 有参数 | 派生类 `new()` 第一行必须调用 `super.new(...)` |
-| 想跳过中间父类 | 不允许，不能 `super.super.new()` |
+
+若父类构造函数没有参数，或者所有参数都有默认值，省略显式调用时，隐式的 `super.new()`也能成立。
 
 ---
 
-### 8.1.6 Driver 中使用基类句柄
+### 8.1.5 驱动类
 
-Driver 不应该关心事务到底是 Transaction 还是 BadTr。它只需要使用 Transaction 这个公共接口。
+驱动器每次从信箱取一笔 Transaction，调用校验方法，接着把字段送到引脚。先看这段代码中有没有对 bad_crc 的判断。
+
 ```systemverilog
 class Driver;
     mailbox gen2drv;                     // Generator 到 Driver 的事务通道
@@ -138,25 +125,18 @@ class Driver;
         forever begin
             gen2drv.get(tr);             // 阻塞等待下一个事务对象
             tr.calc_crc();               // virtual 决定实际调用哪个版本
-            // drive DUT with tr.src, tr.dst, tr.data ...
+            // 这里按协议驱动引脚，实际发送会等待时钟
         end
     endtask
 endclass
 ```
-基类句柄 `Transaction tr` 可以指向 Transaction 对象，也可以指向 BadTr 对象。
-| 实际对象类型 | `tr.calc_crc()` 调用结果 |
-|-------------|--------------------------|
-| Transaction | `Transaction::calc_crc()` |
-| BadTr | `BadTr::calc_crc()` |
-> **关键点**：Driver 只依赖基类接口。这样新事务类型可以进入同一个 Driver，而不需要重写 Driver。
 
----
+只要对象实现了 Transaction 的接口，Driver 就能调用 `tr.calc_crc()`。到底会不会翻转校验值，由传进来的对象决定。
 
-## 8.2 蓝图模式 Blueprint
-
-### 8.2.1 简单 Generator 的限制
+### 8.1.6 简单的发生器类
 
 最直接的发生器会在循环里创建一个 Transaction，随机化后放入 mailbox。
+
 ```systemverilog
 class Generator;
     mailbox gen2drv;                     // 输出通道：把事务送给 Driver
@@ -167,26 +147,23 @@ class Generator;
     endfunction
 
     task run;
-        forever begin
+        repeat (10) begin
             tr = new();                  // 写死为 Transaction
-            assert(tr.randomize());       // 使用 Transaction 默认约束随机化
+            if (!tr.randomize()) $fatal(1, "No transaction");
             gen2drv.put(tr);             // 将对象句柄传给 Driver
         end
     endtask
 endclass
 ```
-这个写法有两个问题。
-| 问题 | 说明 |
-|------|------|
-| 类型写死 | 每次都创建 Transaction，无法自然创建 BadTr |
-| 约束固定 | 只能使用 Transaction 原本的约束 |
-解决思路：把“创建什么对象”从 Generator 中拿出来，交给一个可替换的模板对象。
+
+这段代码每次都在 Generator 里直接构造 Transaction。即便我们已经写好了 BadTr，也没有入口让测试把它交给发生器。可以把要创建的事务样式交给测试来选。
 
 ---
 
-### 8.2.2 蓝图模式的核心思路
+## 8.2 蓝图（Blueprint）模式
 
-蓝图对象相当于“事务模板”。Generator 不直接 `new Transaction`，而是随机化蓝图，再复制蓝图。
+在发生器里留一个 `blueprint` 句柄，默认指向普通事务。每轮先随机化这个对象，再把它的副本交给 driver。`copy()` 由事务类实现，具体代码见 8.5 节。
+
 ```systemverilog
 class Generator;
     mailbox gen2drv;                     // 发生器到驱动器的通道
@@ -200,40 +177,37 @@ class Generator;
     task run;
         Transaction tr;                  // 本轮真正要发送的事务副本
 
-        forever begin
-            assert(blueprint.randomize()); // 先随机化模板对象
+        repeat (10) begin
+            if (!blueprint.randomize()) $fatal(1, "No transaction");
             tr = blueprint.copy();        // 复制蓝图，而不是直接发送蓝图
             gen2drv.put(tr);             // 每次 put 的都是独立对象
         end
     endtask
 endclass
 ```
-| 步骤 | 含义 |
-|------|------|
-| 创建 `blueprint` | 生成默认事务模板 |
-| 测试中替换 `blueprint` | 改变 Generator 产生的事务类型 |
-| 随机化 `blueprint` | 得到本轮事务的随机值 |
-| `copy()` | 生成独立事务对象 |
-| `put()` | 发送给下游 Driver |
-> **注意**：不能把 `blueprint` 本身直接放进 mailbox。否则下一轮随机化会修改同一个对象，导致前面送出的事务也被改变。
 
----
+第一轮产生报文 A，第二轮接着在同一张蓝图上生成 B。若把蓝图直接交给信箱，驱动器来取 A 时内容可能已变成 B。复制后再发送，两次操作就有各自的对象。
 
-### 8.2.3 Environment 三阶段
+### 8.2.1 environment类
 
 教材使用 Build、Run、Wrap-up 三阶段组织测试平台。
+
 | 阶段 | 作用 |
 |------|------|
 | `build()` | 创建组件、连接 mailbox/interface |
 | `run()` | 启动 Generator、Driver、Monitor 等线程 |
 | `wrap_up()` | 检查结果、打印报告、清理资源 |
-这种结构把固定平台搭建逻辑放在 Environment 中，把测试差异放在顶层 test 中。
 
----
+发生器和驱动器共享同一个信箱。build 结束时对象和连接已经齐全，run 还没开始，这个时间点正适合选择本次测试需要的事务类型。
 
-### 8.2.4 使用扩展事务替换蓝图
+### 8.2.2 一个简单的测试平台
 
-如果希望 Generator 产生 BadTr，不需要改 Generator，只需要在 test 中替换蓝图。
+普通测试按顺序调用 `env.build()`、`env.run()` 和 `env.wrap_up()`。若 driver 一直循环取包，环境还要按计划发送的数量等到最后一笔完成，才能做收尾检查。
+
+### 8.2.3 使用扩展的Transaction类
+
+下面将默认蓝图换成 BadTr。这样生成的事务就多了一个可随机化的 bad_crc 字段。
+
 ```systemverilog
 program automatic test;
     Environment env;                     // 顶层测试环境句柄
@@ -252,80 +226,31 @@ program automatic test;
     end
 endprogram
 ```
-| 组件 | 是否需要知道 BadTr |
-|------|-------------------|
-| test | 需要 |
-| Environment | 不需要 |
-| Generator | 不需要 |
-| Driver | 不需要 |
-这就是蓝图模式的价值：变化集中在 test 中，底层平台保持通用。
 
----
-
-### 8.2.5 用扩展类改变随机约束
+### 8.2.4 使用扩展类改变随机约束
 
 继承不仅可以增加字段和方法，也可以增加或覆盖约束。
+
 ```systemverilog
 class Nearby extends Transaction;
     constraint c_nearby {
-        dst inside {[src-100 : src+100]}; // 限制 dst 靠近 src
+        if (dst >= src) dst - src <= 100;
+        else            src - dst <= 100;
     }
 endclass
-
-program automatic test;
-    Environment env;
-
-    initial begin
-        env = new();
-        env.build();
-
-        begin
-            Nearby nb = new();           // 新蓝图只改变随机约束
-            env.gen.blueprint = nb;      // Generator 代码不用改
-        end
-
-        env.run();
-        env.wrap_up();
-    end
-endprogram
 ```
-如果派生类中定义了与基类同名的约束，派生类约束会替代基类约束。
-> **经验**：新增约束适合“缩小随机空间”；同名覆盖约束适合“改变原有规则”，但要谨慎命名，避免别人读代码时误判行为。
+
+例如 src 为 10，dst 可以在 0 到 110 之间。若直接用无符号的 `src-100` 当下界，它可能回绕成一个很大的数。这里先比较大小，再用大数减小数。
+
+测试把 `Nearby` 对象赋给 `env.gen.blueprint` 后，这条约束就参与随机化。若派生类增加一个新名字的约束，原来的条件仍然生效。若与基类约束同名，派生类中的定义会覆盖相应的基类约束。后续若要保留 Nearby 自身类型，也要给它实现相应的复制方法。
 
 ---
 
-## 8.3 类型向下转换和虚方法
+## 8.3 类型向下转换（downcasting）和虚方法
 
-### 8.3.1 向上赋值
+### 8.3.1 使用$cast作类型向下转换
 
-派生类句柄可以直接赋给基类句柄，这叫向上转换。
-```systemverilog
-Transaction tr;                          // 基类句柄
-BadTr bad;                               // 派生类句柄
-bad = new();                             // 实际创建 BadTr 对象
-tr = bad;                                // 合法：基类句柄指向派生类对象
-$display(tr.src);                        // 只能访问基类中声明的成员
-tr.display();                            // virtual 时调用 BadTr::display()
-```
-为什么合法？因为 BadTr 对象中包含 Transaction 的所有字段和方法。
-
----
-
-### 8.3.2 为什么需要向下转换
-
-基类句柄只能访问基类接口，即使它实际指向 BadTr 对象，也不能直接访问 `bad_crc`。
-```systemverilog
-Transaction tr;
-BadTr bad;
-tr = new();                              // 实际对象是 Transaction
-bad = tr;                                // 错误：不能直接把基类句柄赋给派生类句柄
-```
-原因是：Transaction 对象不一定真的有 BadTr 的字段。
-如果确实知道 `tr` 指向的是 BadTr 对象，需要使用 `$cast`。
-
----
-
-### 8.3.3 `$cast` 的用法
+可以把 BadTr 赋给 Transaction 句柄，因为 BadTr 具备基类的字段和方法。反过来，看到一个 Transaction 句柄，却还不知道它指向普通事务还是带错误开关的事务。若要访问 `bad_crc`，先检查实际对象的类型。
 
 ```systemverilog
 Transaction tr;                          // 基类句柄
@@ -340,24 +265,27 @@ $cast(bad2, tr);                         // tr 实际指向 BadTr，所以成功
 if (!$cast(bad2, tr))
     $display("cannot assign tr to bad2");
 ```
+
 | `$cast` 形式 | 失败时行为 | 使用场景 |
 |-------------|------------|---------|
 | `$cast(dst, src);` | 运行时报错 | 类型必须正确 |
 | `if (!$cast(dst, src))` | 返回 0，不自动报错 | 允许失败并自行处理 |
+
 > **注意**：`$cast` 复制的是句柄，不是对象内容。转换成功后，两个句柄仍然指向同一个对象。
 
 ---
 
-### 8.3.4 虚方法的动态绑定
+### 8.3.2 虚方法
 
-虚方法根据**对象实际类型**调用，而不是根据句柄声明类型调用。
+先让 `tr` 指向普通事务，再让它指向一笔要注错的 `BadTr`。调用语句始终写成 `tr.calc_crc()`。把基类的方法声明为 `virtual` 后，仿真器会根据 `tr` 此刻指向的对象选择实现。
+
 ```systemverilog
 class Transaction;
     rand bit [31:0] src, dst, data[8];   // 事务随机字段
     bit  [31:0] crc;                     // 派生计算字段
 
     virtual function void calc_crc();
-        crc = src ^ dst ^ data.xor;      // 基类默认 CRC 算法
+        crc = src ^ dst ^ data.xor();    // 用异或演示校验字段的计算
     endfunction
 endclass
 
@@ -371,6 +299,7 @@ class BadTr extends Transaction;
     endfunction
 endclass
 ```
+
 ```systemverilog
 Transaction tr;
 BadTr bad;
@@ -380,29 +309,27 @@ initial begin
     tr.calc_crc();                        // Transaction::calc_crc()
 
     bad = new();                         // 创建错误事务
-    bad.calc_crc();                       // BadTr::calc_crc()
+    bad.bad_crc = 1;                     // 让派生类把计算结果翻转
+    bad.calc_crc();                      // BadTr::calc_crc()
 
     tr = bad;                            // 基类句柄指向派生类对象
     tr.calc_crc();                        // BadTr::calc_crc()
 end
 ```
-| 是否 virtual | `tr = bad; tr.calc_crc();` 调用 |
+
+这些二态字段在示例中都从 0 开始。普通事务计算得到 0，`BadTr` 则先调用父类方法，再把结果按位取反，得到 `32'hFFFF_FFFF`。把 `bad` 赋给 `tr` 只改变了句柄指向，最后一次调用仍会发生这次取反。
+
+| 基类方法是否声明为 virtual | `tr = bad; tr.calc_crc();` 调用 |
 |-------------|--------------------------------|
 | 是 | `BadTr::calc_crc()` |
 | 否 | `Transaction::calc_crc()` |
 
 ---
 
-### 8.3.5 虚方法签名
+### 8.3.3 签名
 
-派生类覆盖虚方法时，必须保持相同签名。
-| 签名组成 | 说明 |
-|----------|------|
-| 方法名 | 必须一致 |
-| 参数个数 | 必须一致 |
-| 参数类型 | 必须一致 |
-| 返回类型 | 必须一致 |
-| task/function 类型 | 不能互换 |
+重写时保持方法名、参数名字、方向、类型和顺序一致。这里也沿用相同的返回类型。若只想增加一个日志前缀，可以在基类一开始就给它提供默认值。
+
 ```systemverilog
 class Base;
     // 父类先确定统一接口
@@ -416,63 +343,56 @@ class Child extends Base;
     // virtual function void display();                 // 错误：签名不同
 endclass
 ```
-> **经验**：基类虚方法的参数要提前设计。后面再改签名，会牵连整个继承体系。
+
+一条已有的 `tr.display()` 调用能继续工作，调试时还可以写 `tr.display("RX ")`。只在子类里临时增加参数，经过基类句柄调用时就找不到这个接口了。
 
 ---
 
-## 8.4 合成、继承和其他替代方法
+## 8.4 合成、继承和其他替代的方法
 
-### 8.4.1 “有一个”和“是一个”
+### 8.4.1 在合成和继承之间取舍
 
 选择合成还是继承，最简单的判断是看关系。
+
 | 关系 | 适合方法 | 例子 |
 |------|----------|------|
 | “有一个” | 合成 | 数据包有 header 和 payload |
 | “是一个” | 继承 | BadTr 是一种 Transaction |
-合成把多个小对象组合成一个大对象；继承把一个已有对象特化成另一个对象。
+
+例如 Driver 已经能发送 `Transaction`。现在只想让某类包故意算错 CRC，保留原有发送流程，就让 `BadTr` 继承 `Transaction`。若只是给包加一份时间统计，用一个独立的统计对象更自然。
 
 ---
 
-### 8.4.2 合成和继承对比
-
-| 问题 | 更适合继承 | 更适合合成 |
-|------|------------|------------|
-| 是否把多个独立小类组合成大类 | 否 | 是 |
-| 新类是否与旧类处于相近抽象级别 | 是 | 否 |
-| 低级字段是否总是存在 | 是 | 否 |
-| 旧代码能否直接处理新增信息 | 是 | 否 |
-例如 Driver 只关心 Transaction 接口，那么 BadTr 很适合继承 Transaction。
-
----
-
-### 8.4.3 合成的问题
+### 8.4.2 合成的问题
 
 以以太网帧为例，如果一个 MAC 帧对象中再包含一个 VLAN 对象，字段访问会变深。
+
 ```systemverilog
-// 不推荐：示意合成带来的层次
-class EthMacFrame;
-    typedef enum {II, IEEE} kind_e;      // 帧格式类型
-    rand kind_e kind;                    // 决定本帧是哪种格式
-    rand bit [47:0] da, sa;              // 目的/源 MAC 地址
-    rand bit [15:0] len;                 // 长度字段
-    rand Vlan vlan_h;                    // 子对象：额外一层层次
+class Vlan;
+    rand bit [15:0] vlan;
 endclass
 
-class Vlan;
-    rand bit [15:0] vlan;                // VLAN 信息
+class EthMacFrame;
+    typedef enum {II, IEEE} kind_e;
+    rand kind_e kind;
+    rand bit [47:0] da, sa;
+    rand bit [15:0] len;
+    rand Vlan vlan_h;
+
+    function new();
+        vlan_h = new();
+    endfunction
 endclass
 ```
-访问 VLAN 字段可能变成：
-```systemverilog
-eth_h.vlan_h.vlan
-```
-合成还可能带来随机化问题：是否创建 `vlan_h` 取决于随机字段 `kind`，但随机化前对象又必须已经创建。
+
+现在要读 VLAN 字段，访问路径变成了 `eth_h.vlan_h.vlan`。如果某种帧根本不带 VLAN 呢？在调用 `randomize()` 之前，`kind` 还没有选定，而随机化不会自动为一个空句柄创建对象。这里先在构造函数里创建 `vlan_h`，再由帧格式决定打包时是否写入这个字段。
 
 ---
 
-### 8.4.4 继承的问题
+### 8.4.3 继承的问题
 
 继承可以减少字段访问层次，但也有代价。
+
 | 代价 | 说明 |
 |------|------|
 | 需要虚方法 | 可扩展行为要提前声明为 virtual |
@@ -480,41 +400,28 @@ eth_h.vlan_h.vlan
 | 签名固定 | 虚方法参数后续不好改 |
 | 初始化复杂 | 基类无法约束派生类才有的字段 |
 | 不支持多继承 | SystemVerilog 一个类只能继承一个父类 |
+
 当事务类型共享一套接口、只有部分行为随类型变化时，可以用继承。
 
 ---
 
-### 8.4.5 现实中的折中：扁平类
+### 8.4.4 现实世界中的其他方法
 
 对于协议帧这种字段很多、变体很多的对象，有时一个不分层的大类反而更实用。
+
 | 方案 | 优点 | 缺点 |
 |------|------|------|
 | 合成 | 层次清楚 | 随机化和字段访问可能麻烦 |
 | 继承 | 替换方便 | 需要虚方法和类型转换 |
 | 扁平类 | 约束集中、调试直接 | 类可能比较大 |
+
 扁平类通常使用 `kind` 这类判别字段，再配合条件约束控制不同格式下哪些字段有效。
 
 ---
 
 ## 8.5 对象的复制
 
-### 8.5.1 为什么蓝图必须 copy
-
-蓝图模式中，Generator 每轮都会随机化 `blueprint`。如果直接发送 `blueprint` 句柄，所有事务都会指向同一个对象。
-正确做法是：随机化蓝图，然后复制出一个独立事务。
-```systemverilog
-assert(blueprint.randomize());           // 随机化模板
-tr = blueprint.copy();                   // 复制成独立事务
-gen2drv.put(tr);                         // 发送副本，而不是发送模板
-```
-| 写法 | 后果 |
-|------|------|
-| `gen2drv.put(blueprint)` | 多个 mailbox 条目指向同一对象 |
-| `gen2drv.put(blueprint.copy())` | 每个事务都是独立对象 |
-
----
-
-### 8.5.2 基类中的 copy
+前面每次都调用 `blueprint.copy()`。最容易出错的是用 BadTr 做蓝图，copy 却固定创建一个普通 Transaction。即使地址和数据都复制对了，驱动器也收不到 bad_crc，调用的还是普通事务的方法。先看基类怎样实现。
 
 ```systemverilog
 class Transaction;
@@ -530,11 +437,10 @@ class Transaction;
     endfunction
 endclass
 ```
-copy 的返回类型是 Transaction，因为虚方法覆盖时必须保持签名一致。
 
----
+基类版本创建新的 Transaction。与单纯赋句柄相比，复制后的地址和数据已经可以独立修改。
 
-### 8.5.3 派生类中的 copy
+派生类创建的对象也要是派生类型，这样才能把它新增的 bad_crc 一起带过去。
 
 ```systemverilog
 class BadTr extends Transaction;
@@ -552,14 +458,13 @@ class BadTr extends Transaction;
     endfunction
 endclass : BadTr
 ```
-虽然返回类型是 Transaction，但实际返回对象可以是 BadTr。
-> **注意**：派生类 copy 不能只复制基类字段，必须复制派生类新增字段，否则错误注入状态会丢失。
 
----
+这里使用 Transaction 作为统一的返回类型。把返回值放进一个基类句柄里，实际对象仍然是 BadTr。
 
-### 8.5.4 copy_data 方法
+### 8.5.1 copy_data方法
 
 直接在每个派生类 copy 中复制所有字段，会导致重复代码。更好的方式是拆成 `copy()` 和 `copy_data()`。
+
 ```systemverilog
 class Transaction;
     rand bit [31:0] src, dst, data[8];
@@ -580,44 +485,35 @@ class Transaction;
     endfunction
 endclass
 ```
-派生类只负责复制自己新增的数据。
-| 方法 | 职责 |
-|------|------|
-| `copy()` | 创建目标对象，返回句柄 |
-| `copy_data()` | 把字段复制到目标对象 |
-BadTr 的 `copy_data()` 先调用 `super.copy_data(to)`，再 `$cast` 到 BadTr 并复制 `bad_crc`。
 
----
+在 BadTr 版本中，先确认目标能保存派生类的字段，再让父类复制公共数据，最后拷贝错误开关。以下两个方法放进同一个 BadTr 类，用来替换上面的逐字段实现。
 
-### 8.5.5 指定复制目标
-
-copy 还可以支持“复制到已有对象”。
 ```systemverilog
-class Transaction;
-    virtual function Transaction copy(Transaction to = null);
-        if (to == null)
-            copy = new();                // 未指定目标：创建新对象
-        else
-            copy = to;                   // 指定目标：复用已有对象
+virtual function void copy_data(input Transaction to);
+    BadTr target;
+    if (!$cast(target, to) || target == null)
+        $fatal(1, "BadTr destination required");
+    super.copy_data(to);
+    target.bad_crc = bad_crc;
+endfunction
 
-        copy_data(copy);                 // 统一复制字段
-    endfunction
-endclass
+virtual function Transaction copy();
+    BadTr target = new();
+    copy_data(target);
+    return target;
+endfunction
 ```
-BadTr 版本也必须保持相同签名；如果传入已有对象，需要 `$cast` 成 BadTr 后再调用 `copy_data()`。
-| 参数 | 行为 |
-|------|------|
-| `to == null` | 创建一个新对象 |
-| `to != null` | 复用已有对象 |
-| 派生类复用对象 | 先 `$cast` 检查类型 |
+
+### 8.5.2 指定复制的目标
+
+若目标本来就存在，可以直接用 `source.copy_data(target)`。决定是否复用之前，要先确认没有其他线程还拿着旧的 target 等待比对。
 
 ---
 
 ## 8.6 抽象类和纯虚方法
 
-### 8.6.1 抽象类的作用
+如果不仅有报文，还要让寄存器访问和总线请求都能比较、复制、打印，可以把公共接口抽出来。BaseTr 提供统一的编号分配，具体怎样判断两笔事务相等，交给每种事务自己定义。
 
-抽象类可以被继承，但不能直接实例化。
 ```systemverilog
 virtual class BaseTr;
     static int count;                    // 所有事务共享的计数器
@@ -633,32 +529,9 @@ virtual class BaseTr;
     pure virtual function void display(input string prefix = "");
 endclass : BaseTr
 ```
-| 语法 | 含义 |
-|------|------|
-| `virtual class` | 抽象类，不能直接 `new()` |
-| `pure virtual function` | 纯虚方法，只有原型，没有方法体 |
-| `static int count` | 所有对象共享的计数器 |
-| `id = count++` | 给每个事务分配唯一编号 |
-抽象类适合放在验证包中，作为所有事务的统一父类。
 
----
+抽象类允许声明句柄，不能直接创建对象。继承 BaseTr 的具体类需要为三个纯虚方法提供实现。这里用 extern 把声明和方法体分开。下例展示类内声明，实际编译时要提供类外方法体。
 
-### 8.6.2 纯虚方法
-
-纯虚方法强制派生类实现统一接口。
-| 方法 | 目的 |
-|------|------|
-| `compare()` | 记分板比较事务 |
-| `copy()` | 蓝图模式复制事务 |
-| `display()` | 调试输出事务 |
-如果一个派生类没有实现所有纯虚方法，它仍然不能被实例化。
-> **注意**：纯虚方法只能出现在抽象类中。抽象类也可以包含普通方法，例如 BaseTr 的 `new()`。
-
----
-
-### 8.6.3 Transaction 实现 BaseTr
-
-Transaction 继承 BaseTr 后，必须实现 `compare()`、`copy()` 和 `display()`。
 ```systemverilog
 class Transaction extends BaseTr;
     rand bit [31:0] src, dst, crc, data[8]; // Transaction 的具体字段
@@ -669,75 +542,22 @@ class Transaction extends BaseTr;
     extern function new();                                         // 构造函数
 endclass
 ```
-| 方法 | 实现要点 |
-|------|----------|
-| `compare()` | 先 `$cast` 成 Transaction，再逐字段比较 |
-| `copy()` | 创建或复用对象，再复制字段 |
-| `display()` | 打印 id 和关键字段 |
-| `new()` | 调用 `super.new()`，保留 BaseTr 的 id 分配逻辑 |
 
-**pure virtual 和 extern virtual 的区别**
-
-`pure virtual` 和 `extern virtual` 都可以在类里只写方法头，但含义不同。
-
-`pure virtual` 表示父类只规定接口，不提供实现，子类必须实现。
-```systemverilog
-virtual class A;                       // [1] 抽象类：不能直接 new
-    pure virtual function void f();    // [2] 纯虚函数：只有声明，子类必须实现
-endclass
-```
-`A` 不能直接 `new()`。如果某个子类没有实现 `f()`，这个子类也仍然是抽象的，不能实例化。
+`pure virtual` 在抽象类里只规定方法的接口。`extern virtual` 表示当前类提供实现，方法体写在类外。下面以 `display` 为例。
 
 ```systemverilog
-class B;
-    extern virtual function void f();  // [1] extern 声明，实现放类外
-endclass
-
-function void B::f();                  // [2] 类外实现（类名::方法名）
-    $display("B::f");
+function void Transaction::display(input string prefix = "");
+    $display("%sid=%0d src=%h dst=%h", prefix, id, src, dst);
 endfunction
 ```
-`B` 可以直接 `new()`，因为 `f()` 有具体实现。
-
-| 写法 | 有没有实现 | 是否强制子类实现 | 类能不能直接 `new()` |
-|------|------------|------------------|----------------------|
-| `pure virtual function void f();` | 没有 | 是 | 不能 |
-| `extern virtual function void f();` | 有，写在类外 | 否 | 可以 |
-
-`pure virtual` 声明留给具体派生类实现的方法。`extern virtual` 在类内声明虚方法，方法体写在类外。
 
 ---
 
-### 8.6.4 抽象类的价值
+## 8.7 回调
 
-| 没有抽象类 | 使用抽象类 |
-|------------|------------|
-| 每个事务类接口可能不同 | 所有事务都有统一接口 |
-| Generator 难以参数化 | Generator 可以依赖 BaseTr |
-| Scoreboard 难以通用 | Scoreboard 可以调用 `compare()` |
-| 调试输出风格不统一 | 统一 `display()` |
+### 8.7.1 创建一个回调任务
 
----
-
-## 8.7 回调 Callback
-
-### 8.7.1 为什么需要回调
-
-Driver 可能需要很多可选行为。
-| 可选行为 | 例子 |
-|----------|------|
-| 注入错误 | 改写 CRC、破坏数据 |
-| 丢弃事务 | 随机 drop packet |
-| 延迟事务 | 插入随机等待 |
-| 同步事务 | 等待某个事件后再发送 |
-| 记分板连接 | 把期望事务送给 scoreboard |
-| 覆盖率采样 | 收集功能覆盖率 |
-如果每种行为都改 Driver，Driver 会越来越复杂。
-回调的做法是：Driver 在固定位置调用一个可扩展的对象方法，具体行为由 test 决定。
-
----
-
-### 8.7.2 回调基类
+有时想在 driver 发送前随机丢掉一笔事务，有时只想在发送完成后统计数量。把两个调用点留在 driver 中，让测试给它注册需要的动作，就能分别启用这两种行为。
 
 ```systemverilog
 virtual class Driver_cbs;
@@ -752,15 +572,17 @@ virtual class Driver_cbs;
     endtask
 endclass
 ```
+
 | 方法 | 调用时机 | 常见用途 |
 |------|----------|----------|
 | `pre_tx()` | 发送事务前 | drop、delay、错误注入、记分板期望值 |
 | `post_tx()` | 发送事务后 | 覆盖率采样、日志记录 |
+
 这里的 `pre_tx()` 和 `post_tx()` 不是纯虚方法，因为很多回调只需要实现其中一个。
 
 ---
 
-### 8.7.3 Driver 调用回调
+下面的 driver 片段沿用环境提供的 agt2drv 信箱和 transmit 任务。每一笔开始前先清掉上一笔的 drop 标记。
 
 ```systemverilog
 class Driver;
@@ -788,45 +610,50 @@ class Driver;
     endtask
 endclass
 ```
+
 | 代码 | 含义 |
 |------|------|
 | `Driver_cbs cbs[$]` | 保存多个回调对象 |
 | `foreach (cbs[i])` | 按队列顺序调用回调 |
 | `drop` | 回调可控制是否丢弃事务 |
 | `transmit(tr)` | 真正发送事务 |
-> **注意**：教材原意是 drop 为真时丢弃事务。实际代码中应写 `if (drop) continue;`，避免逻辑写反。
+
+一笔报文若在 pre_tx 被标记为丢弃，执行 continue 后会跳过发送和 post_tx。因此记录真正发出去的包时，应考虑把记录动作放在后面。
 
 ---
 
-### 8.7.4 使用回调注入干扰
+### 8.7.2 使用回调来注入干扰
 
 ```systemverilog
 class Driver_cbs_drop extends Driver_cbs;
     virtual task pre_tx(ref Transaction tr, ref bit drop);
-        // 每 100 个事务随机丢弃 1 个
-        drop = ($urandom_range(0, 99) == 0); // 命中 0 时 drop=1
+        // 每次独立抽取，单次丢弃概率为 1%
+        if ($urandom_range(99, 0) == 0) drop = 1;
     endtask
 endclass
 ```
-在 test 中注册回调。
-注册方式：`env.drv.cbs.push_back(new_driver_callback);`
+
+创建 `Driver_cbs_drop drop_cb = new();`，在启动前调用 `env.drv.cbs.push_back(drop_cb);`。若队列中还有其他回调，后面的回调要保留已经确定的丢弃决定。
+
 | 队列操作 | 效果 |
 |----------|------|
 | `push_back()` | 放到队尾，较晚执行 |
 | `push_front()` | 放到队首，较早执行 |
+
 回调顺序会影响语义，例如先 drop 再采样覆盖率，和先采样再 drop，统计结果不同。
 
 ---
 
-### 8.7.5 记分板简介
+### 8.7.3 记分板简介
 
-记分板用于保存期望结果，并与实际结果比较。
+假设设计把报文原样转发，同一个源地址最多有一笔在途。记分板可以按源地址找到对应的期望项，再检查目的地和内容。这里沿用 8.5 节定义了 copy 方法的 Transaction 版本。
+
 ```systemverilog
 class Scoreboard;
     Transaction scb[$];                  // 保存期望事务
 
     function void save_expect(input Transaction tr);
-        scb.push_back(tr);               // 将期望事务放到队尾
+        scb.push_back(tr.copy());
     endfunction
 
     function void compare_actual(input Transaction tr);
@@ -835,13 +662,18 @@ class Scoreboard;
         q = scb.find_index(x) with (x.src == tr.src); // 简化示例：按 src 匹配
 
         case (q.size())
-            0:       $display("No match found");
-            1:       scb.delete(q[0]);   // 匹配成功，删除对应期望项
-            default: $display("Error, multiple matches found!");
+            0: $error("No match found");
+            1: begin
+                if (scb[q[0]].dst != tr.dst || scb[q[0]].data != tr.data)
+                    $error("Payload or destination mismatch");
+                scb.delete(q[0]);
+            end
+            default: $error("More than one pending transaction for this source");
         endcase
     endfunction : compare_actual
 endclass : Scoreboard
 ```
+
 | 匹配数量 | 含义 |
 |----------|------|
 | 0 | 没有找到期望事务 |
@@ -850,7 +682,7 @@ endclass : Scoreboard
 
 ---
 
-### 8.7.6 用回调连接记分板
+### 8.7.4 与使用回调的记分板进行连接
 
 ```systemverilog
 class Driver_cbs_scoreboard extends Driver_cbs;
@@ -860,26 +692,30 @@ class Driver_cbs_scoreboard extends Driver_cbs;
         this.scb = scb;                  // 构造时连接到环境中的记分板
     endfunction
 
-    virtual task pre_tx(ref Transaction tr, ref bit drop);
-        scb.save_expect(tr);             // 发送前记录期望事务
+    virtual task post_tx(ref Transaction tr);
+        scb.save_expect(tr);       // 发送成功后才登记
     endtask
 endclass
 ```
+
 test 中注册记分板回调。
+
 ```systemverilog
 begin
     Driver_cbs_scoreboard dcs = new(env.scb); // 创建带 scb 句柄的回调
     env.drv.cbs.push_back(dcs);               // 注册到 Driver 回调队列
 end
 ```
+
 Monitor 也可以有自己的回调，用来把 DUT 实际输出送入 `compare_actual()`。
-> **经验**：记分板和覆盖率通常是被动组件，适合通过回调接入测试平台，而不是让它们主动监听多个 mailbox。
+这里假设 transmit 成功返回后，输出还未交给检查器。若输出可能在同一拍到达，可让输入、输出监视器各自入队，收齐后再配对，避免组件执行先后导致误报。
 
 ---
 
-### 8.7.7 用回调调试
+### 8.7.5 使用回调来调试事务处理器
 
 如果事务处理器行为不符合预期，可以临时添加一个 debug 回调。
+
 ```systemverilog
 class Driver_cbs_debug extends Driver_cbs;
     virtual task pre_tx(ref Transaction tr, ref bit drop);
@@ -888,9 +724,47 @@ class Driver_cbs_debug extends Driver_cbs;
     endtask
 endclass
 ```
-| 调试方法 | 用途 |
-|----------|------|
-| 打印 `%m` | 查看当前层次路径 |
-| 在队首插入 debug 回调 | 查看其他回调修改前的事务 |
-| 在队尾插入 debug 回调 | 查看其他回调修改后的事务 |
-调试回调应该尽量不改变事务内容，避免调试代码本身影响测试结果。
+
+把这个回调放到队首，能看到驱动器刚取到的内容。放到队尾，则会看到前面各个回调修改后的结果。若两次打印不一样，再逐个查看哪些回调改变了事务。
+
+---
+
+## 8.8 参数化的类
+
+### 8.8.1 一个简单的堆栈（stack）
+
+堆栈无论保存整数还是事务，操作都是后进先出。只要把元素类型做成参数，压入和弹出的代码就可以共用。
+
+```systemverilog
+class Stack #(type T = int);
+    local T entries[$];
+
+    function void push(input T value);
+        entries.push_back(value);
+    endfunction
+
+    function bit try_pop(output T value);
+        if (entries.size() == 0) return 0;
+        value = entries.pop_back();
+        return 1;
+    endfunction
+endclass
+```
+
+```systemverilog
+module stack_test;
+    Stack #(int) numbers;
+    initial begin
+        int value;
+        numbers = new();
+        numbers.push(10);
+        numbers.push(20);
+        while (numbers.try_pop(value))
+            $display("%0d", value); // 先 20，后 10
+    end
+endmodule
+```
+
+### 8.8.2 关于参数化类的建议
+
+把类型换成 `Stack #(Transaction)` 就可以保存事务句柄。此时压入的仍然是句柄。要保留对象在这个时刻的内容，可以先调用 copy 再入栈。若一组类需要共用同一种参数组合，可以用 typedef 给这组参数起名，减少各处重复的类型声明。

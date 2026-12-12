@@ -1,6 +1,6 @@
 # SV、UVM、AMBA 总线学习笔记
 
-![最后更新](https://img.shields.io/badge/%E6%9C%80%E5%90%8E%E6%9B%B4%E6%96%B0-2026--11--22-blue)
+![最后更新](https://img.shields.io/badge/%E6%9C%80%E5%90%8E%E6%9B%B4%E6%96%B0-2026--12--12-blue)
 ![License](https://img.shields.io/badge/License-MIT-purple)
 ![GitHub Stars](https://img.shields.io/github/stars/qingxuanxx/sv_uvm_axi_notes?style=flat&color=yellow)
 ![面经](https://img.shields.io/badge/%E9%9D%A2%E7%BB%8F-100%E7%AF%87-orange)
@@ -12,16 +12,16 @@
 - 📘 **SystemVerilog 学习笔记**：数据类型、随机化、线程通信、面向对象、功能覆盖率（第 2~9 章）
 - 🚀 **UVM 实战学习笔记**：平台搭建、UVM 基础、TLM、phase、sequence、寄存器模型、factory、可重用性（第 1~9 章）
 - 🔌 **AMBA 总线协议**：AXI、AXI-Lite、AXI-Stream、AHB、APB
-- 🎯 **面试八股**收录 [SV 27 题](./sv学习笔记/sv_八股.md)、[UVM 30 题](./uvm学习笔记/uvm_八股.md)和 [AXI 40 题](./axi学习笔记/axi_八股.md)。点击“题目来源”里的面经名称，可查看原始提问和面试上下文。
+- 🎯 **面试八股**收录 [SV 27 题](./sv学习笔记/sv_八股.md)、[UVM 30 题](./uvm学习笔记/uvm_八股.md)和 [AXI 40 题](./axi学习笔记/axi_八股.md)。
 - 📄 **面试书笔记**：《Cracking Digital VLSI Verification Interview》整理
-- 📝 **面经**收录 100 篇面试记录，涵盖校招和实习，按[设计（10 篇）](./面经/设计/)和[验证（90 篇）](./面经/验证/)浏览。
+- 📝 **面经**收录 100 篇面试记录，涵盖校招和实习，按[设计（10 篇）](./面经/设计/)和[验证（90 篇）](./面经/验证/)整理。
 - 🧩 **场景设计**：模块验证方案、feature 拆分、测试点分解、故障排查（待完成）
 - ✍️ **笔试真题**：各公司笔试记录与高频考点归纳（待完成）
 - 🖥️ **手撕代码**：面经手撕题目整理（待完成）
 
-> **面经更新近况**：27 届秋招差不多结束了，最近小红书也没有什么新增面经。预计 2027 年 3–4 月，等大家开始找实习、参加春招，我会陆续整理一批新面经放上来。
+> **面经更新近况**：27 届秋招差不多结束了，最近小红书也没有什么新增面经。预计 2027 年 3–4 月，等大家开始找实习、参加春招的时候，我会陆续整理一批新面经放上来。
 
-> 仓库里绝大多数面经整理自小红书，收录的帖子实在太多，没能逐一联系原作者征求同意。如果你是原帖作者，希望撤下对应的面经，可以[提交 Issue](https://github.com/qingxuanxx/sv_uvm_axi_notes/issues/new)联系我，附上仓库里的面经链接，我会尽快删除。
+> 仓库里绝大多数面经整理自小红书，收录的帖子实在太多，没能逐一联系原作者征求同意。如果你是原作者，希望撤下对应的面经，可以[提交 Issue](https://github.com/qingxuanxx/sv_uvm_axi_notes/issues/new)联系我，附上仓库里的面经链接，我会尽快删除。
 
 ## 目录
 
@@ -55,7 +55,8 @@ sv_uvm_axi_notes/
 │   ├── axi-lite学习笔记.md
 │   ├── axi-stream学习笔记.md
 │   └── axi_八股.md
-├── 面试书_CrackingVLSI/ # 《Cracking Digital VLSI Verification Interview》笔记（10章）
+├── 面试书_CrackingVLSI/ # 《Cracking Digital VLSI Verification Interview》中文问答（正文 9 章，共 540 题）
+│   ├── README.md            # 全书目录与题号索引
 │   ├── 00_前言与面试准备.md
 │   ├── 01_数字逻辑设计.md
 │   ├── 02_计算机体系结构.md
@@ -92,4 +93,4 @@ sv_uvm_axi_notes/
 - ARM AMBA 3 APB Protocol（IHI 0024）：https://developer.arm.com/documentation/ihi0024
 - ARM AMBA AHB Protocol Specification（IHI 0033）：https://developer.arm.com/documentation/ihi0033
 
-> 最后更新：2026-11-22
+> 最后更新：2026-12-12

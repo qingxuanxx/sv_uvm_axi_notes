@@ -1,43 +1,19 @@
-# UVM实战 第 5 章学习笔记：UVM 验证平台的运行
+# UVM实战 第5章 UVM验证平台的运行
 
-UVM 在 `build_phase` 创建组件，在 `connect_phase` 连接端口。运行测试时，组件可以用 objection 让当前任务阶段持续到激励发送、响应检查等工作完成。需要独立推进动态 phase 的组件可以分到不同 domain。
+## 5.1 phase机制
 
----
+### 5.1.1 task phase与function phase
 
-## 5.0 本章定位
-
-| 章节 | 核心问题 |
-|------|----------|
-| 5.1 | phase 的类型、顺序、跳转、调试和超时 |
-| 5.2 | objection 如何控制 task phase 生命周期 |
-| 5.3 | 多个 domain 如何让动态 phase 独立运行 |
-
-读 phase 调度代码时，可以分别看执行顺序、组件树的遍历方向和阶段结束条件。
-
-1. 时间顺序：build 之后 connect，run-time 之后 extract。
-2. 空间顺序：同一 phase 如何遍历 UVM component 树。
-3. 生命周期：objection 何时让 phase 等待或结束。
-
-### function phase 与 task phase
-
-- function phase 不能等待时钟，主要用于搭结构和收尾。
-- task phase 可以等待时钟或事务。
-- 在 task phase 中，尚未撤销的 objection 会阻止该阶段结束。
-- domain 可以为一组组件安排独立的动态 phase。
-
----
-
-## 5.1 phase 机制
-### 5.1.1 task phase 与 function phase
 phase 按是否允许消耗仿真时间分成两类。
 
-| 类型 | 实现 | 是否耗时 | 典型 phase |
+| 类型 | 实现 | 能否等待 | 典型 phase |
 |------|------|----------|------------|
 | function phase | function | 否 | build、connect、extract、report |
-| task phase | task | 是 | run、reset、main、shutdown |
+| task phase | task | 可以 | run、reset、main、shutdown |
 
 **function phase**
-function phase 在仿真时间上不允许使用延时或事件等待。
+
+同一个仿真时刻，env 就能创建 agent 和 scoreboard。`build_phase` 是函数，里面不能直接等复位释放或等时钟。
 
 ```systemverilog
 function void my_env::build_phase(uvm_phase phase);
@@ -50,7 +26,7 @@ function void my_env::build_phase(uvm_phase phase);
 endfunction
 ```
 
-常见职责：
+沿着仿真开始到结束的顺序看，函数阶段分别负责这些工作。
 
 | phase | 典型职责 |
 |-------|----------|
@@ -64,6 +40,7 @@ endfunction
 | final_phase | 关闭文件、最终清理 |
 
 **task phase**
+
 ```systemverilog
 task my_driver::main_phase(uvm_phase phase);
     forever begin
@@ -74,49 +51,36 @@ task my_driver::main_phase(uvm_phase phase);
 endtask
 ```
 
-task phase 可包含：
-
-- `#delay`。
-- `@event`。
-- `wait`。
-- blocking TLM get/put。
-- fork/join 并发进程。
+这里的 `get_next_item` 可以一直等到 sequence 给出请求。取到报文以后，`drive_one_packet` 还要等好几个时钟，直到把最后一字节发出去。这样的行为可以写在 task phase 里。
 
 **总体 phase 顺序**
+
 ```mermaid
 flowchart TD
-    BUILD["build<br/>自顶向下建树"] --> CONN["connect<br/>自底向上连端口"]
-    CONN --> EOE["end_of_elaboration<br/>检查结构、打印拓扑"]
-    EOE --> SOS["start_of_simulation<br/>仿真前最后设置"]
+    BUILD["build，自顶向下建树"] --> CONN["connect，自底向上连端口"]
+    CONN --> EOE["end_of_elaboration，检查结构、打印拓扑"]
+    EOE --> SOS["start_of_simulation，仿真前最后设置"]
 
-    SOS --> RUN["run_phase<br/>与 12 个 run-time phase 并行"]
+    SOS --> RUN["run_phase，与 12 个 run-time phase 并行"]
     SOS --> R1["pre_reset → reset → post_reset"]
     R1 --> R2["pre_configure → configure → post_configure"]
     R2 --> R3["pre_main → main → post_main"]
     R3 --> R4["pre_shutdown → shutdown → post_shutdown"]
 
-    RUN --> EX["extract<br/>提取统计"]
+    RUN --> EX["extract，提取统计"]
     R4 --> EX
-    EX --> CH["check<br/>查残留、查遗漏"]
-    CH --> REP["report<br/>输出 PASS/FAIL"]
-    REP --> FIN["final<br/>清理"]
+    EX --> CH["check，查残留、查遗漏"]
+    CH --> REP["report，输出 PASS/FAIL"]
+    REP --> FIN["final，清理"]
 ```
 
 `run_phase` 与 12 个 run-time phase 并行。
 
 ---
 
-### 5.1.2 动态运行 phase（12 个 run-time phase）
+### 5.1.2 动态运行phase
 
-12 个 run-time phase 分 4 组，每组是"pre_* → 核心 → post_*"的包裹结构：
-
-```mermaid
-flowchart TD
-    R1["pre_reset → reset → post_reset<br/>复位组"] --> R2["pre_configure → configure → post_configure<br/>配置组"]
-    R2 --> R3["pre_main → main → post_main<br/>主激励组"] --> R4["pre_shutdown → shutdown → post_shutdown<br/>收尾组"]
-```
-
-核心四阶段：
+UVM 把运行期间的工作分成四组。每一组都有前置、主体和后置三个阶段。比如 `pre_reset` 可以先暂停发送，`reset` 复位设计，`post_reset` 再检查复位值。
 
 | 核心 phase | 典型行为 |
 |------------|----------|
@@ -125,37 +89,23 @@ flowchart TD
 | main_phase | 主要激励、监测和检查 |
 | shutdown_phase | 结束流量、断电或收尾 |
 
-pre_* 是开场白、post_* 是谢幕：给各组件留出统一的前后准备位置。例如 scoreboard 在 reset_phase 清空旧数据，防止新旧数据混在一起：
+假设规格规定复位会丢弃正在传输的包，scoreboard 在 `reset_phase` 也要清掉这些待比较的事务。若规范要求保留某部分状态，就只清除受复位影响的部分。
 
 ```systemverilog
 task my_scoreboard::reset_phase(uvm_phase phase);
-    expected_q.delete();          // [1] 清掉复位前未比较的数据
-    error_count = 0;              // [2] 错误计数归零
+    expected_q.delete();          // 清掉复位前未比较的数据
+    // 历史错误仍保留，避免后一次复位抹掉前面的失败。
 endtask
 ```
 
-两个容易忽略的点：
+同一 domain 内，各组件共用这套运行阶段。只要复位控制器还需要时间完成复位，就可以在 `reset_phase` 里提出 objection。即便 scoreboard 提前清完队列，也要等大家一起进入下一阶段。
 
-1. **task phase 靠 objection 续命**：没人 raise_objection，phase 会被瞬间跳过（详见 5.2）。
-2. **全树同步**：所有组件的同一个 phase 都执行完，才进入下一个 phase，各组件因此能在同一语义阶段对齐动作。
+### 5.1.3 phase的执行顺序
 
-**为什么要拆成 4 组**
+看日志时要分清两个问题。`build_phase` 和 `connect_phase` 谁先执行，取决于阶段之间的次序。到了同一个 `build_phase`，先调用 env 还是 agent，则取决于组件树的遍历方向。
 
-- 不同场景挂不同 sequence（如 ch2 的 `i_agt.sqr.main_phase`）。
-- 支持运行中重新复位（phase jump）。
-- 各组件在同一语义阶段同步动作，不会错位。
+**自顶向下执行 build_phase**
 
----
-
-### 5.1.3 phase 的执行顺序
-“自上而下”有两种含义。
-
-| 维度 | 含义 |
-|------|------|
-| 时间上的自上而下 | 不同 phase 按 phase 图顺序推进 |
-| 空间上的自上而下 | 同一 phase 按 UVM 树从 parent 到 child 执行 |
-
-**build_phase：top-down**
 ```text
 test.build → env.build → agent.build → driver.build
 ```
@@ -165,19 +115,18 @@ UVM 自顶向下遍历组件树执行 `build_phase`。在这个例子中，env �
 ```systemverilog
 function void env::build_phase(uvm_phase phase);
     super.build_phase(phase);
-    i_agt = my_agent::type_id::create("i_agt", this);  // [1] env 先造出 i_agt
+    i_agt = my_agent::type_id::create("i_agt", this);  // env 先造出 i_agt
     scb   = my_scoreboard::type_id::create("scb", this);
 endfunction
 ```
 
-**易错点**：漏创建或拼错名字的组件不在树上，它的 build 及之后所有 phase 静默不执行，后续引用得到 null，错误往往在很后面才暴露。
+若日志里看不到某个组件的 build，先打印组件树，确认它是否被创建、父组件和实例名是否与预期一致。
 
-component 必须在 build 阶段完成创建。
+通常在 `build_phase` 内建好组件树。报文这类普通对象不属于组件树，可以等到发送前再创建。
 
-object 不进入 component 树，可在任意合理阶段创建。
+**自底向上执行 connect_phase**
 
-**其他 function phase：bottom-up**
-教材指出，除 build_phase 外，大多数 function phase 按树从叶到根执行。
+`connect`、`end_of_elaboration`、`start_of_simulation`、`extract`、`check`、`report` 这些函数阶段都先访问子组件。最后的 `final_phase` 和 `build_phase` 一样，从父组件开始。
 
 ```text
 driver.connect → agent.connect → env.connect → test.connect
@@ -187,101 +136,41 @@ driver.connect → agent.connect → env.connect → test.connect
 
 ```systemverilog
 // agent 的 connect：把内部 mon 的端口暴露出来
-function void i_agt::connect_phase(uvm_phase phase);
-    ap = mon.ap;                 // [1] agent.ap 指向 mon.ap
+function void my_agent::connect_phase(uvm_phase phase);
+    ap = mon.ap;                 // agent.ap 指向 mon.ap
 endfunction
 
 // env 的 connect：用 agent 暴露的端口做跨组件连接
-function void env::connect_phase(uvm_phase phase);
-    i_agt.ap.connect(mdl.port);  // [2] 需要 i_agt.ap 已经有效
+function void my_env::connect_phase(uvm_phase phase);
+    i_agt.ap.connect(agt_mdl_fifo.analysis_export);
+    mdl.port.connect(agt_mdl_fifo.blocking_get_export);
 endfunction
 ```
 
-**task phase：bottom-up 启动、并发运行**
-调度器为各组件启动并行的 task phase 进程。
+**任务阶段的并发**
 
-```mermaid
-flowchart TD
-    GO["同时运行（bottom-up 启动）"] --> DRV["driver.main"]
-    GO --> MON["monitor.main"]
-    GO --> AGT["agent.main"]
-    GO --> ENV["env.main"]
-```
+在同一个 `main_phase`，driver 可以等下一笔请求，monitor 可以等输入有效，scoreboard 也可以同时等预期结果。三个任务分别运行，任何一个任务先进入等待都不妨碍其余任务启动。
 
-不要依赖 task phase 的启动先后完成通信同步。
+兄弟组件间若有先后依赖，要把依赖写出来。例如 A 等 B 产生结果时，让 A 在 FIFO 的 `get` 处等待。依赖实例名字典序或创建先后，改一个实例名就可能改变结果。
 
-**机制**：调度器按树顺序逐个调用各组件 main_phase，但每个调用 fork 成独立进程互不阻塞；全部启动后统一等待"完成条件"。等价逻辑：
+**什么时候进入 post_main_phase**
 
-```systemverilog
-foreach (comp in tree) begin
-    fork comp.main_phase(phase);   // [1] 全部 fork，不等待
-    join_none
-end
-wait (phase.phase_done == 0);      // [2] 统一等待：objection 归零且进程结束
-// 到达 [2] 后才进入 post_main_phase
-```
-
-**兄弟 component 的顺序**
-教材在 UVM 1.1d 源码中观察到同层 component 按实例名字典序遍历，而非创建顺序。
-
-```systemverilog
-A_inst0 = A::type_id::create("dddd", this);
-A_inst1 = A::type_id::create("zzzz", this);
-A_inst2 = A::type_id::create("jjjj", this);
-A_inst3 = A::type_id::create("aaaa", this);
-```
-
-观察顺序可能是：
-```text
-aaaa -> dddd -> jjjj -> zzzz
-```
-
-但 UVM 标准不应被理解为保证此具体字典序。
-
-> **规则**：兄弟 component 之间不能依赖 phase 执行顺序；有依赖就应使用显式配置、连接或同步机制。
-
-**真相**：UVM 1.1d 中 m_children 是关联数组（uvm_component m_children[string]，key 为实例名），遍历按 key 字典序，与创建顺序无关。这是实现细节，标准不保证，工程上不应依赖。
-
-**run-time phase 的全局同步**
-假设 A.main 耗时 100，B.main 耗时 200：
-
-```mermaid
-flowchart TD
-    A["A.main（耗时 100，完成后等 B）"] --> SYNC["所有 main 完成"]
-    B["B.main（耗时 200）"] --> SYNC
-    SYNC --> PM["A/B.post_main 同时开始"]
-```
-
-每个 component 完成自己的 main 后，要等待该 domain 中其他 component 的 main 完成。
-
-下一 run-time phase 只有在当前 phase 的 objection 全部结束后才开始。
+同一个 domain 内，调度器根据阶段的 objection 和结束条件决定何时前进。长期运行的 monitor 可以一直写 `forever`，阶段结束时，仍在运行的相关进程会被终止。
 
 例子中，A 和 B 各提出一个 objection，分别在仿真时间 100 和 200 撤销。`main_phase` 的 objection 计数随之变化。
 
-| 时间 | phase_done | 状态 |
+| 时间 | objection 总数 | 状态 |
 |------|-----------|------|
 | 0 | 2（A、B 各 raise 一次） | main 运行中 |
 | 100 | 1（A drop 并结束，B 仍在跑） | A 等 B |
 | 200 | 0（B drop 并结束） | 归零，main 结束 |
 
-A 在时间 100 撤销 objection 后，B 仍让 `main_phase` 继续运行。到时间 200，B 也撤销了 objection，调度器可以进入下一阶段。`post_main_phase` 有自己的 objection 计数。
+时刻 200，B 也撤销了 objection。调度器进入 `post_main_phase`，从这里开始，A 和 B 在新阶段里各自提出的 objection 才决定下一次推进的时间。
 
-**run_phase 与 run-time phase 同步**
-`run_phase` 与 12 个动态 phase 并行——两套独立运行的体系：
-
-```text
-体系 A：run_phase              ← 一条线，从 start_of_simulation 一路跑到 extract 前
-体系 B：12 个 run-time phase   ← 一条线，pre_reset → ... → post_shutdown 顺序走
-两者并行，各有各的 objection 计数
-```
-
-进入 extract 的判据 = 两条线都收工：
-
-- 体系 B：12 个动态 phase 全部走完（各自 objection 归零）。
-- 体系 A：run_phase 完成或被终止（objection 归零，或进程被 kill）。
-- 相关 objection 全部撤销。
+`run_phase` 与这 12 个动态运行阶段并行。前者有自己的 objection，动态阶段也各有自己的 objection。到了 `extract_phase` 之前，两条路径要汇合。
 
 **phase 时间线示例**
+
 ```systemverilog
 task A::main_phase(uvm_phase phase);
     phase.raise_objection(this);
@@ -307,7 +196,8 @@ task B::post_main_phase(uvm_phase phase);
     phase.drop_objection(this);
 endtask
 ```
-执行时间：
+
+假设两个阶段之间没有额外等待，可以从日志中读出下面这条时间线。
 
 | 时间 | 事件 |
 |------|------|
@@ -317,35 +207,13 @@ endtask
 | 400 | B.post_main 完成，等待 A |
 | 500 | A.post_main 完成，进入后续 phase |
 
-时间轴推演（第一关 main_phase）：
-
-```text
-时间轴：  0            100          200
-A 的活：  [============]                   ← 100 干完，drop
-B 的活：  [=========================]      ← 200 才干完，drop
-```
-
-时间轴推演（第二关 post_main_phase）：
-
-```text
-时间轴：  200          400         500
-A 的活：  [=========================]   ← 这关 A 要 300，干到 500
-B 的活：  [============]                ← 这关 B 只要 200，干到 400
-```
-
-单个 component 提前完成不会独自进入下一动态 phase，同一 domain 必须在 phase 边界同步。
+两段耗时不能简单地按同一个组件相加。main 阶段花了 `max(100, 200) = 200`，post_main 又花了 `max(300, 200) = 300`，所以这两段合计 500 个时间单位。
 
 ---
 
-### 5.1.4 UVM 树的遍历
-UVM 树遍历常见两种方式：
+### 5.1.4 UVM树的遍历
 
-| 遍历 | 含义 |
-|------|------|
-| 广度优先 | 先访问所有兄弟，再访问孩子 |
-| 深度优先 | 先完成一个子树，再访问兄弟子树 |
-
-教材说明 UVM 使用深度优先遍历 phase。
+假设 env 有四个子组件，`i_agt` 下面又挂着 driver、monitor 和 sequencer。按广度优先遍历，要先走完 env 的所有直接子组件。UVM 的构建使用深度优先遍历，走到 `i_agt` 就会继续访问它的子组件。
 
 ```mermaid
 flowchart TD
@@ -358,11 +226,7 @@ flowchart TD
     IAGT --> SQR["sqr"]
 ```
 
-可能先完成 `i_agt` 子树，再访问后续兄弟。
-
-叔侄 component 的相对顺序也可能受兄弟结点名字和深度优先遍历共同影响。
-
-不要写出以下隐式依赖：
+如果调度器先进入 `i_agt`，那么它访问 `drv` 时，旁边的 `scb` 可能还没有执行 `build_phase`。下面的检查就有问题。
 
 ```systemverilog
 // 错误设计思路：假定 scoreboard.build 必然早于 driver.build
@@ -370,14 +234,16 @@ if (!scb.already_ready)
     `uvm_fatal("ORDER", "scoreboard should have run first")
 ```
 
-应把共享条件设置在共同祖先或 config object 中。
+两边共用的配置，可以让 env 在创建它们时准备好。两边要互连，等到 `connect_phase` 再做。
 
 ---
 
-### 5.1.5 super.phase 的内容（⚠️ 未理解，待复习，先跳过）
+### 5.1.5 super.phase的内容
+
 是否调用 `super.xxxx_phase` 取决于父类是否实现了必要行为。
 
-**build_phase 通常必须调用**
+**父类怎样处理配置**
+
 ```systemverilog
 function void my_driver::build_phase(uvm_phase phase);
     super.build_phase(phase);     // 保留父类配置应用等行为
@@ -385,16 +251,15 @@ function void my_driver::build_phase(uvm_phase phase);
 endfunction
 ```
 
-教材特别强调，`uvm_component::build_phase` 会处理 field automation 的配置应用。
+第 3 章的 `pre_num` 示例就依赖教材版本里 `uvm_component::build_phase` 的自动配置。在子类里保留 `super.build_phase(phase)`，字段才能按那种方式取到设置值。
 
-**UVM 基类的其他 phase 多为空**
-uvm_component 的许多默认 phase 只调用旧式空方法或直接 return，因此直接继承 UVM 类时，某些 super 调用在功能上可省略。
+**父类还创建了哪些组件**
 
-但工程上保持调用通常更稳妥。
-
-**用户父类不为空时必须保留**
 ```systemverilog
 class my_test extends base_test;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     function void connect_phase(uvm_phase phase);
         super.connect_phase(phase); // base_test 可能设置 report 或检查配置
         // my_test 的额外行为
@@ -402,12 +267,13 @@ class my_test extends base_test;
 endclass
 ```
 
-> **判断原则**：不要只看 UVM 当前源码是否为空；要看直接父类和未来扩展是否需要该调用。
+例如 `base_test::build_phase` 负责创建 env。子类若直接重写 build 而略过父类实现，后面 `env.i_agt` 就可能是空句柄。调试时从直接父类开始看最有效。
 
 ---
 
-### 5.1.6 build 阶段出现 UVM_ERROR 停止仿真
-在 end_of_elaboration_phase 及其之前出现 UVM_ERROR，UVM 会把 build/elaboration 错误汇总，并以内部 UVM_FATAL 停止运行。
+### 5.1.6 build阶段出现UVM_ERROR停止仿真
+
+教材使用的 UVM 版本会在 elaboration 收尾时检查已经累计的错误。如果构建和连接期间记录了 `UVM_ERROR`，默认流程可能以 `BUILDERR` 终止。
 
 ```systemverilog
 function void my_driver::build_phase(uvm_phase phase);
@@ -419,210 +285,91 @@ function void my_driver::build_phase(uvm_phase phase);
 endfunction
 ```
 
-即使这里是 UVM_ERROR，elaboration 结束时也可能因 BUILDERR 退出。
-
-**UVM_ERROR 与 UVM_FATAL 的取舍**
-
-| 选择 | 特点 |
-|------|------|
-| UVM_FATAL | 第一个问题出现时立即结束 |
-| UVM_ERROR | 尽量收集多个 build 问题后统一结束 |
-
-大型平台编译和优化耗时很长时，使用 ERROR 暴露多个配置错误可能更高效。
-
-对会导致空句柄访问的关键问题，仍要谨慎决定是否立即 fatal。
+如果缺了三项独立配置，分别用 `uvm_error` 记录，就能在这一轮日志里看到三处错误。若下一行就要访问一个空句柄，可以在检查失败处直接报 `uvm_fatal`，把原因留在出错的位置。
 
 ---
 
-### 5.1.7 phase 的跳转
-`phase.jump(目标phase)` 可让当前 schedule 跳到另一 phase。
+### 5.1.7 phase的跳转
 
-典型场景：运行中检测到 DUT 复位，main_phase 跳回 reset_phase。
-
-```
-正常流程：pre_reset → reset → ... → main → ...
-跳转后：  main → jump → reset → ... → main（重新跑）
-```
-
-**driver reset_phase**
+测试要求在发送过程中重新复位时，可以请求当前运行阶段的调度回到 reset。例如，控制组件正在执行 `main_phase`，这时可以调用下面的方法。
 
 ```systemverilog
-task my_driver::reset_phase(uvm_phase phase);
-    phase.raise_objection(this);
-
-    vif.data  <= '0;              // [1] 接口立刻置空闲
-    vif.valid <= 1'b0;
-
-    while (!vif.rst_n)
-        @(posedge vif.clk);       // [2] 等复位释放才继续
-
-    phase.drop_objection(this);
-endtask
+phase.jump(uvm_reset_phase::get());
 ```
 
-**main_phase 监测异步复位**
-```systemverilog
-task my_driver::main_phase(uvm_phase phase);
-    fork
-        forever begin
-            seq_item_port.get_next_item(req);   // [1] 正常发激励
-            drive_one_packet(req);
-            seq_item_port.item_done();
-        end
+跳转会影响同一调度中的其他组件。回到 reset 后，要重新驱动复位、处理还没结束的激励，按 DUT 约定清理参考模型与计分板的状态。还要记录是否已经触发过本次跳转，否则第二次进入 main 时又会走到相同分支。
 
-        begin
-            @(negedge vif.rst_n);               // [2] 盯异步复位
-            phase.jump(uvm_reset_phase::get()); // [3] 发现复位 → 跳回 reset
-        end
-    join
-endtask
-```
+### 5.1.8 phase机制的必要性
 
-**jump 的影响**
-phase jump 影响当前 domain，不只是调用 jump 的单个 component。
+回到 `i_agt.ap` 的例子。env 在构建时先创建了 agent，但这个时候 agent 的 monitor 可能还没创建，`ap` 也没有指向任何端口。若紧接着就做连接，拿到的很可能是空句柄。
 
-跳转时要处理：
-
-- 当前 phase 中的并发进程会被终止。
-- objection 可能被清理并产生 warning。
-- driver 手中的 req 可能未 item_done。
-- scoreboard 期望队列可能残留。
-- FIFO 和 reference model 状态需要复位。
-- DUT 跳转后可能输出尾部异常数据。
-
-**可跳转范围**
-教材示例指出：
-
-- 不能从运行时跳回 build/connect 等已完成的 function phase。
-- run_phase 与 12 个 run-time phase 是并行关系，不能简单互跳。
-- run-time schedule 内可向前或向后跳到合法前驱/后继 phase。
-- 向后跳到后续收尾 phase 也需确认资源清理。
-
-**防止无限跳转**
-```systemverilog
-if (!has_jumped) begin
-    has_jumped = 1;
-    phase.jump(uvm_reset_phase::get());
-end
-```
-
-跳转条件必须防止每次返回 main 后再次无条件跳转。
+把创建和连接分到两个阶段后，UVM 先让整棵树完成构建，再从下面的 agent 开始连接。以后给 agent 增加一个覆盖率收集器，只需在它内部安排好创建和连接，外层 env 仍然使用原来的 `i_agt.ap`。
 
 ---
 
-### 5.1.8 phase 机制的必要性
-phase 把“创建、连接、运行、检查、报告”分配到确定阶段。
+### 5.1.9 phase的调试
 
-没有 phase 时，用户必须手工保证：
+怀疑某个阶段根本没运行，可以在仿真命令后加上 `+UVM_PHASE_TRACE`。
 
-```mermaid
-flowchart TD
-    S1["先创建所有 component"] --> S2["再连接所有端口"]
-    S2 --> S3["再启动激励和监测"]
-    S3 --> S4["最后检查并报告"]
-```
-
-若创建和连接语句交错，很容易在对象尚未创建时连接。
-
-UVM 的设计：
-
-| 阶段 | 统一工作 |
-|------|----------|
-| build_phase | 创建结构 |
-| connect_phase | 建立连接 |
-| run-time phase | 执行耗时行为 |
-| check/report | 检查和汇总 |
-
-自动 phase 调度让每个 component 只实现自己的局部行为，框架负责全局顺序。
-
----
-
-### 5.1.9 phase 的调试
-命令行打开 phase trace：
 ```text
-<sim_command> +UVM_PHASE_TRACE
+vsim -c work.top_tb +UVM_PHASE_TRACE -do "run -all; quit"
 ```
 
-常见 trace 状态：
+教材使用的 UVM 1.1d 会在日志里打印这些标记。
 
 | 标记 | 含义 |
 |------|------|
 | STRT | phase 开始 |
-| SKIP | 没有 objection，phase 被快速跳过 |
+| SKIP | 没有 objection 要求继续等待，阶段可以向前推进 |
 | DONE | phase 完成 |
 | SCHEDULED | 后续 phase 已调度 |
 
-适合排查：
-
-- 为什么 main_phase 没执行耗时代码。
-- 哪个 phase 停住。
-- phase jump 是否发生。
-- 某个 domain 当前位于什么 phase。
-
-trace 输出很大，通常只在调试时开启。
+例如 `main` 的 `STRT` 和 `SKIP` 在同一时刻出现，先找负责启动激励的 test 或 sequence，看看它有没有及时在这个阶段提出 objection。若只看到 `STRT` 却迟迟不见 `DONE`，可以接着用 5.2.5 节的办法查谁还没完成。
 
 ---
 
 ### 5.1.10 超时退出
-测试挂起时，仿真时间可能持续前进但没有 transaction 或 error。
 
-设置全局 timeout：
+假设最长的一组合法激励能在 400 ns 内完成。某次仿真时钟一直在跳，计分板却再也等不到最后一包。可以把全局超时设在 500 ns，让这次仿真停下来并报错。
+
 ```systemverilog
 function void base_test::build_phase(uvm_phase phase);
     super.build_phase(phase);
 
     uvm_top.set_timeout(
         500ns,                    // 最大仿真时间
-        0                         // 0：允许后续覆盖
+        0                         // 0 表示不允许后续覆盖
     );
 endfunction
 ```
 
 达到 timeout 后，UVM 报 fatal 并结束。
 
-命令行：
-```text
-+UVM_TIMEOUT="300ns,YES"          // YES/NO：是否允许被代码里的设置覆盖
-```
+`set_timeout` 的第二个参数是 `overridable`。设成 1 允许之后再改，设成 0 会锁定这次设置。命令行也可以通过 `+UVM_TIMEOUT` 指定超时值，时间单位要和所用仿真环境核对。
 
-参数含义：`set_timeout(时间, 可否覆盖)`——第二参数 0 表示"这次设置不是最终的，后面还能改"，1 表示"锁死"。
-
-timeout 应根据最长合法测试设置，过短会误杀慢场景，过长会浪费回归资源。
-
-| timeout 设置 | 建议 |
-|--------------|------|
-| 单元测试 | 略高于最长合法场景 |
-| 随机回归 | 结合 transaction 数量和最大延迟估算 |
-| 调试模式 | 可适当放宽，但不能完全取消保护 |
+全局超时依赖仿真时间向前走。若程序困在一个没有任何等待的 `forever` 循环里，连 1 ns 都走不到，这个超时也不会触发。
 
 ---
 
-## 5.2 objection 机制
-### 5.2.1 objection 与 task phase
-objection 是 task phase 的存活计数。
+## 5.2 objection机制
+
+### 5.2.1 objection与task phase
+
+可以把 objection 理解为对调度器说“这部分工作还没完成”。对同一个 task phase，提出一次就多记一次，完成时再撤销。
 
 ```systemverilog
 task my_sequence::body();
-    if (starting_phase != null)              // [1] sequence 通常由 phase 启动才有 starting_phase
-        starting_phase.raise_objection(this); // [2] 举手：我要干活，phase 别结束
+    if (starting_phase != null)              // sequence 通常由 phase 启动才有 starting_phase
+        starting_phase.raise_objection(this);
 
     // 需要仿真时间的测试行为
 
     if (starting_phase != null)
-        starting_phase.drop_objection(this);  // [3] 放手：我干完了
+        starting_phase.drop_objection(this);
 endtask
 ```
 
-**基本规则**
-
-- **drop 前必须 raise**，raise 让计数 +1，drop 让计数 -1，**顺序错（先 drop）就是非法操作**，UVM 会报错。
-- **所有 objection 归零后，当前 phase 才能结束**——即 5.1.3 的 phase_done 计数：同一 domain 所有组件的 raise/drop 累加在**同一个计数器**上，计数归零且进程结束才放行；"快的等慢的"就是计数还没归零。
-- **若 phase 从未 raise，UVM 可在 0 时间立即跳过它**——即 5.1.9 trace 的 **SKIP**：计数恒为 0，phase 瞬间完成，耗时代码没机会跑。
-- **phase 结束时仍运行的无限循环会被框架终止**——如果 raise 了、代码里有个 `forever` 循环，drop 永远执行不到，计数永远不归零 → phase 永远不结束 → 仿真挂死；UVM 会在 phase 结束条件满足时强制杀掉仍在跑的 phase 进程。
-
-**只有 driver raise**
-
-**核心**：objection 是**挂在 phase 上**的，不是挂在组件上的。同一个 phase 里，**任何一个**组件的 raise 都能让整个 phase 活着。
+假设只有 driver 提出 objection，100 个时间单位后撤销。monitor 自己没有提出 objection，在这段时间里也能继续采集信号。
 
 ```systemverilog
 task driver::main_phase(uvm_phase phase);
@@ -632,19 +379,11 @@ task driver::main_phase(uvm_phase phase);
 endtask
 
 task monitor::main_phase(uvm_phase phase);
-    forever collect_one_packet(); // 可在这 100 时间内并发运行（它不需要 raise，因为 driver 的 raise 已经保住了 phase）
+    forever collect_one_packet(); // 每次采集都会等待接口信号
 endtask
 ```
 
-monitor 不必自己 raise；同一 phase 中任一 component 的 objection 都能保持整个 phase 存活。
-
-100 时间后 objection 归零，monitor 的 forever 进程被终止。、
-
-这就是"同计数器"的威力：**一个组件的 raise 保护了所有组件**。monitor 只管采集，不需要关心 phase 死活。
-
-**完全没有 objection**
-
-**核心**：**代码里有延时 ≠ phase 会等待**。phase 的等待条件是"计数归零 + 进程结束"，不是"代码写完"。
+没有额外等待时，时刻 100 之后调度器就可以结束这个阶段，monitor 的循环也随之停止。再把 driver 的两句 objection 都拿掉。
 
 ```systemverilog
 task driver::main_phase(uvm_phase phase);
@@ -652,254 +391,189 @@ task driver::main_phase(uvm_phase phase);
 endtask
 ```
 
-即使代码写有延时，UVM 仍可立即进入下一 phase。
+如果其他组件也没有提出 objection，调度器可以在 `#100` 结束前就进入下一个阶段。
 
-> **关键**：耗时代码存在并不等于 phase 会等待，必须至少有一个有效 objection。
-
-**run_phase 的特殊关系**
-run_phase 与动态 phase 并行——两条线各有独立的 objection 计数器，互不影响：
-
-- **main_phase 有 objection 时，run_phase 即使不 raise 也可运行**：main 的 raise 只保护动态 phase 这条线；run_phase 在另一条线上，只要它自己的进程（如 forever 循环）还没结束，就会一直运行，不需要任何人替它 raise。
-- **只有 run_phase raise，而 main_phase 没有 objection，main_phase 可能被快速跳过**：run 的 raise 只保护 run_phase 自己；main 这条线没人 raise，计数器恒为 0，main 会在 0 时间被跳过（SKIP），里面写的耗时代码不会执行——但测试还能靠 run_phase 继续跑。
-- **进入 extract 前，run_phase 与动态 phase 的 objection 都必须结束**：extract 是 run 阶段的总出口，两条线都必须收工（动态 phase 链全部走完 + run_phase 结束）才能进入，任何一条线还挂着 objection 都进不去。
-
-**run_phase 与 main_phase 对照**
-
-| objection 位于 | main_phase | run_phase |
-|----------------|------------|-----------|
-| main_phase | main 正常存活 | run 可并行运行 |
-| run_phase | main 仍可能快速跳过 | run 正常存活 |
-| 两者都有 | 各自由自己的 objection 约束 | 最后统一等待 |
-| 两者都没有 | 动态 phase 快速推进 | run 进程也可能很快被终止 |
-
-因此不要用 run_phase 的 objection 假设 main_phase 一定执行完整，也不要反过来用 main 的时长代表 run 的完成条件。
+假设 test 在 `run_phase` 里保持了 1 μs 的 objection，而 driver 在 `main_phase` 中等待复位。如果没有任何组件保持 `main_phase`，它可能在复位完成之前就已经结束。波形上的时钟仍会走完 1 μs，driver 却已经停止工作。
+`run_phase` 和各动态运行阶段都有自己的 objection。它们可以并行推进，到了 `extract_phase` 之前才需要汇合。
 
 ---
 
-### 5.2.2 参数 phase 的必要性
-所有 phase 回调都接收 `uvm_phase phase`：
-```systemverilog
-task main_phase(uvm_phase phase);
-```
+### 5.2.2 参数phase的必要性
 
-这个参数代表当前正在执行的 phase 对象。
-
-为什么必须传参——一个组件可实现多个 phase 回调，各自对应不同的 phase 对象：
+假设同一个 driver 在复位时等 100 个时间单位，在发包时又要等 200 个时间单位。两次等待要分别记在哪个阶段？
 
 ```systemverilog
 class my_driver extends uvm_driver;
-    task reset_phase(uvm_phase phase);     // [1] 复位阶段的回调
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    task reset_phase(uvm_phase phase);     // 复位阶段的回调
         phase.raise_objection(this);
-        ...
+        #100;
         phase.drop_objection(this);
     endtask
 
-    task main_phase(uvm_phase phase);      // [2] 主激励阶段的回调
+    task main_phase(uvm_phase phase);      // 主激励阶段的回调
         phase.raise_objection(this);
-        ...
+        #200;
         phase.drop_objection(this);
     endtask
 endclass
 ```
 
-reset 和 main 是两个不同的 phase 对象，各有自己的 objection 计数器。UVM 调度器跑哪个 phase 就把哪个 phase 对象传进来：raise/drop 中 `this` 表示"谁在举手"，`phase` 表示"举到哪个计数器上"。
-
-用途：
+`reset_phase` 和 `main_phase` 的形参都叫 `phase`，接收到的阶段对象却不同。在 `phase.raise_objection(this)` 中，`phase` 选中本次运行的阶段，`this` 记录提出请求的对象。
 
 | 用途 | 说明 |
 |------|------|
 | `phase.raise_objection(this)` | 在当前 phase 计数器 +1 |
 | `phase.drop_objection(this)` | 在当前 phase 计数器 -1 |
 | `phase.jump(uvm_reset_phase::get())` | 让当前 phase 所在 schedule 跳到别的 phase（5.1.7） |
-| `phase.phase_done` | 访问当前 phase 的完成计数（objection 数） |
-| 查名称/状态 | 比如 `phase.get_name()`，调试时打印"我现在在哪个 phase" |
+| `phase.phase_done` | 教材版本中保存该阶段 objection 的对象，可用来设置 drain time |
+| `phase.get_name()` | 返回阶段名，便于在日志里区分 reset 和 main |
 
-function phase 语法上也能 raise/drop，但它不能耗时，通常没有必要用 objection 控制。
+objection 用于可以耗时的任务阶段。函数阶段不能靠它延长仿真时间。
 
 ---
 
-### 5.2.3 控制 objection 的最佳选择
+### 5.2.3 控制objection的最佳选择
+
 driver、monitor、model 通常有 forever 循环，不适合自己决定测试结束。
 
-**不推荐在 forever 外控制**
+**把一对操作写在 forever 两边会怎样？**
+
 ```systemverilog
 task driver::main_phase(uvm_phase phase);
     phase.raise_objection(this);
 
-    forever begin                              // [1] 无限循环，永不退出
+    forever begin
         seq_item_port.get_next_item(req);
         drive_one_packet(req);
+        seq_item_port.item_done();
     end
 
-    phase.drop_objection(this);   // [2] 永远执行不到：循环出不来，计数无法归零
+    phase.drop_objection(this);
 endtask
 ```
 
-`forever` 循环根本不会退出，`drop` 这行代码**永远到不了** → 计数永远 ≥1 → phase 卡死。所以 **driver 这类"天生无限循环"的组件，不适合自己决定测试什么时候结束**。
+这里的 `drop_objection` 永远执行不到。哪怕最后一个包早已比对完成，调度器仍然在等 driver 撤销 objection。
 
 **在 get_next_item 后 raise 也不可靠**
 
-如果**全平台没人 raise**，phase 在 driver 拿到第一个 item 之前就 SKIP 结束了——你在 `get_next_item` 之后才 raise，**根本没机会执行到**。
+如果等 `get_next_item` 返回后才 raise，又会遇到相反的问题。测试可能在第一个请求到来之前就已经结束。所以可以让知道目标包数的 scoreboard 管理，也可以由控制场景起止的 test 或 sequence 管理。
 
-```systemverilog
-task driver::main_phase(uvm_phase phase);
-    forever begin
-        seq_item_port.get_next_item(req);   // [1] 可能一直阻塞等待
-        phase.raise_objection(this);        // [2] 太晚：phase 可能已 SKIP，raise 没机会执行
-        drive_one_packet(req);
-        phase.drop_objection(this);
-    end
-endtask
-```
+**让 scoreboard 等到比对完成**
 
-**策略一：scoreboard 控制**
 ```systemverilog
 task my_scoreboard::main_phase(uvm_phase phase);
     phase.raise_objection(this);
 
     fork
-        forever begin                        // [1] 一直收期望数据
+        forever begin                        // 一直收期望数据
             packet expected;
             exp_port.get(expected);
             expected_q.push_back(expected);
         end
 
         begin
-            repeat (packet_num) begin        // [2] 收够实际数据就停
+            repeat (packet_num) begin        // 收够实际数据就停
                 packet actual;
                 act_port.get(actual);
                 compare_one(actual);
             end
         end
-    join_any                                 // [3] 等"收够实际数据"先完成
+    join_any                                 // 等"收够实际数据"先完成
 
     phase.drop_objection(this);
 endtask
 ```
 
-**思路**：scoreboard 知道**预期包数**（packet_num）——它清楚"验证什么时候算完成"。收够 packet_num 个实际包就 drop。
+这里约定期望值先到，并且每个输入对应一个输出。收到 `packet_num` 个实际包并完成比较，计分板就撤销 objection。若 DUT 可能丢掉符合过滤规则的包，目标数量要由模型给出，同时设置超时，避免漏包时一直等待。
 
-**策略二：sequence 控制**
+**由 sequence 控制发送过程**
+
 ```systemverilog
 task case_sequence::body();
     if (starting_phase != null)
-        starting_phase.raise_objection(this);   // [1] 发激励前举手
+        starting_phase.raise_objection(this);
 
     repeat (packet_num)
-        `uvm_do(req)                            // [2] 按计划发完激励
+        `uvm_do(req)                            // 按计划发完激励
 
     if (starting_phase != null)
-        starting_phase.drop_objection(this);    // [3] 发完就放手
+        starting_phase.drop_objection(this);
 endtask
 ```
 
-sequence 是**唯一清楚"激励从哪开始、到哪结束"的组件**——它按计划发 packet_num 个包，发完就知道自己干完了，天然适合控制 objection。这就是 UVM 推荐的做法。
+这里使用了教材 1.1d 的 `starting_phase`。由 test 手工启动 sequence 时，这个字段可能为空，可以让 test 在 `seq.start(...)` 前后管理 objection。
 
-注意：激励发送完不代表 DUT 输出和 scoreboard 比较已经完成，需要 drain time 或显式完成条件。
+这段代码撤销 objection 时，最后一次发送已经结束。若 DUT 还在处理最后一包，计分板需要再等一段时间才能比对。
 
 ---
 
-### 5.2.4 set_drain_time 的使用
+### 5.2.4 set_drain_time的使用
+
 DUT 有流水延迟，最后一个输入 transaction 发送完成后，输出可能尚未出现。
 
 ```text
 输入最后一包完成时间 n → DUT 处理延迟 p → 最后输出时间 n+p
 ```
 
-若 n 时刻立即 drop，monitor 可能收不到最后输出。
+如果 n 时刻恰好撤销了最后一个 objection，阶段可能就此结束，monitor 便看不到 n+p 时刻的输出。一个直观的办法是发完后多等一会儿。
 
-```text
-sequence 发完最后一包 → drop objection → 计数归零 → phase 结束
-                                          ↑
-                          但 DUT 还在流水线里处理最后几包！
-                          monitor/scoreboard 还没收完输出
-```
-
-**不推荐每个 sequence 手写固定延时**
 ```systemverilog
+phase.raise_objection(this);
 repeat (10)
     `uvm_do(req)
 
-#100;                            // [1] 重复、难维护、难适配长短包
+#100;
 phase.drop_objection(this);
 ```
 
-问题：每个 sequence 都要猜"等多久"，包长一变就要改。
+包长或流水级数一变，写在各个 sequence 里的 `#100` 都要跟着改。已知等待上限时，可以把它设在 test 里。
 
 **设置 drain time**
 
 ```systemverilog
 task base_test::main_phase(uvm_phase phase);
-    phase.phase_done.set_drain_time(
-        this,
-        200ns                       // [1] objection 归零后继续等待
-    );
+    phase.phase_done.set_drain_time(this, 200ns);
+    phase.raise_objection(this);
+    seq.start(env.i_agt.sqr);  // seq 已在 test 中创建
+    phase.drop_objection(this);
 endtask
 ```
 
-**机制**：`set_drain_time` 挂在 phase_done 上——**当 objection 归零后，phase 不会立刻结束，而是再多等 200ns** 让流水排空。
+这里把 200 ns 设置在 test 对象上。当该对象对应的总计数降到零时，向上层传播最后一次 drop 前要等这段时间。等待期间 monitor 仍然采样，scoreboard 也能继续比较。若又有新的 objection，原来的排空过程会被打断。
 
-流程：
+各阶段分别设置 drain time，默认值是 0。固定等待 200 ns 有个缺点。包早就到了，测试仍要等满这段时间。要是包一直没到，时间一过，测试依然可能结束。
 
-```text
-最后一个 drop → total objection = 0
-            → 等待 drain_time (200ns)
-            → 进入 post_main_phase
-```
-
-**关键细节**：drain time 期间 phase **还没结束**，monitor、scoreboard 等进程**继续运行**——所以最后几包输出能被正常采集和比较。
-
-**每个 phase 独立设置**
-main_phase 的 drain time 不会自动应用到 configure_phase。
-
-未设置时默认 drain time 为 0。
-
-**drain time 的局限**
-
-| 局限 | 说明 |
-|------|------|
-| 拖慢测试 | 每个测试都固定多等 200ns，不管实际需要多久 |
-| 不精确 | 乱序/可变深度流水，固定延时没法精确匹配 |
-| 可能假结束 | 如果 DUT 卡死永远不输出，drain time 到点照样"结束"——实际上漏了数据 |
-
-更可靠的完成条件可以是 scoreboard 的未匹配队列清空或显式 done 事件。
+如果输出延迟随包长和下游背压变化，可以由 test 等待“发送已完成，预期的输出全部比对完毕”，再配合超时。仅仅看到队列为空也可能是因为第一包还没到达。
 
 ---
 
-### 5.2.5 objection 的调试
-命令行：
-```text
-<sim_command> +UVM_OBJECTION_TRACE
-```
+### 5.2.5 objection的调试
 
-trace 会显示：
-
-- 谁 raise/drop。
-- 本对象 count。
-- 向 parent 传播后的 total。
-- objection 描述字符串。
-- 发生时间。
+在命令行加上 `+UVM_OBJECTION_TRACE`。比如仿真一直停在 main，可以先在日志里找到最后几次 `raise`，再按对象全名查对应的 `drop`，对照每次操作后的计数。
 
 **一次 raise 多个 objection**
+
 ```systemverilog
 phase.raise_objection(
     this,
     "case traffic",
-    2                             // [1] 一次 +2
+    2                             // 一次 +2
 );
 
 phase.drop_objection(
     this,
     "case traffic",
-    2                             // [2] 必须对称 -2
+    2                             // 必须对称 -2
 );
 ```
 
-- 第三个参数是**计数**（一次加减 N）；
-- **必须对称**：raise 2 就必须 drop 2，数量不一致 = 永久挂起；
-- 工程建议：**默认一次 1 个**，只有确有多独立工作单元（比如同时跑两个并发任务）才用多计数。
+这里一次提出两份工作，可以一次撤销两份，也可以在各自完成时分两次各撤销一份。最后要能对上总数。
 
 **objection 沿树传播**
+
 ```text
 sequence raise → sequencer total +1
                → agent total +1
@@ -908,7 +582,7 @@ sequence raise → sequencer total +1
                → uvm_top total +1
 ```
 
-**每个父节点的 total = 自己的 + 所有子节点传来的**。phase 最终看的是**全局 total 是否归零**。
+一个组件的总数包括它自己提出的份数和子节点传上来的份数。比如同一个 agent 里的两个 sequence 各提出一次，其中一个完成后，agent 仍有一份工作没结束。
 
 **常见 objection 故障**
 
@@ -920,51 +594,22 @@ sequence raise → sequencer total +1
 | jump 出现清理 warning | 跳转前仍有 objection |
 | sequence 卡住 | driver 未 item_done，不一定是 objection |
 
-**objection 设计检查清单**
+## 5.3 domain的应用
 
-1. 谁真正知道测试何时开始、何时完成？
-2. raise 是否发生在第一个耗时语句之前？
-3. 所有退出路径是否都会执行 drop？
-4. raise/drop 的数量参数是否一致？
-5. phase jump 前是否还有未撤销 objection？
-6. 最后输入完成后，DUT 流水和 scoreboard 是否已排空？
-7. drain time 是否属于正确 phase？
-8. 是否设置了 timeout 防止遗漏 drop 永久挂起？
-9. 是否可用 `+UVM_OBJECTION_TRACE` 看到来源？
-10. 是否把永久运行组件错误地当成测试结束控制者？
+### 5.3.1 domain简介
+
+默认情况下，子组件继承父组件的运行域。UVM 1.1d 的根组件使用名为 `uvm` 的运行域。处在同一运行域里的组件共同推进 reset、configure、main、shutdown 及其前后阶段，一共 12 个。
+
+例如 A 区复位花 300 个时间单位，B 区只花 100。两个区域若必须一起进入主测试，就用同一个 domain。若 B 区复位一结束就要开始运行，观察它在 A 区仍复位时的行为，就可以让两者分开推进。
+
+公共阶段仍由 common domain 统一调度，`run_phase` 与各个运行域的这 12 个阶段并行。分开运行域后，B 可以先开始发包，A 仍在等复位结束。
 
 ---
 
-## 5.3 domain 的应用
-### 5.3.1 domain 简介
-默认情况下，所有 component 位于 common domain。
+### 5.3.2 多domain的例子
 
-同一 domain 中，component 的 12 个 run-time phase 需要同步。
+先让 B 拥有自己的运行域。
 
-如果 DUT 有两个可独立复位、配置和运行的区域，可把其中一部分放入新 domain。
-
-```mermaid
-flowchart LR
-    subgraph C["common_domain"]
-        A["A.reset/main<br/>按本 domain objection 同步"]
-    end
-    subgraph N["new_domain"]
-        B["B.reset/main<br/>独立推进"]
-    end
-```
-
-domain 主要隔离 12 个 run-time phase。
-
-教材强调：
-
-- function phase 仍保持全局同步。
-- run_phase 仍与整体调度有关。
-- 不同 domain 的 reset/main 等动态 phase 可异步推进。
-
----
-
-### 5.3.2 多 domain 的例子
-**创建并设置 domain**
 ```systemverilog
 class block_b extends uvm_component;
     uvm_domain local_domain;
@@ -984,48 +629,58 @@ class block_b extends uvm_component;
             1                     // 递归把所有后代放入该 domain
         );
     endfunction
+    extern virtual task reset_phase(uvm_phase phase);
+    extern virtual task main_phase(uvm_phase phase);
 endclass
 ```
 
-为什么在 connect_phase 设置：
-
-- 子 component 已在 build_phase 创建完成。
-- 递归设置能覆盖完整子树。
-
-`set_domain(domain, hier)` 中 `hier=1` 表示递归应用到后代。
+`connect_phase` 开始时，B 下面的子组件已经建好。`set_domain(local_domain, 1)` 的第二个参数表示连这些子组件一起切换过去。
 
 **不同 domain 独立推进**
-A 在 common domain：
+
+A 在默认的 UVM 运行域中，B 在单独建立的 local_domain 中。下面假设尚未列出的其他动态阶段都不耗时。
+
 ```systemverilog
-task A::reset_phase(uvm_phase phase);
+class block_a extends uvm_component;
+    `uvm_component_utils(block_a)
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
+    extern virtual task reset_phase(uvm_phase phase);
+    extern virtual task main_phase(uvm_phase phase);
+endclass
+
+task block_a::reset_phase(uvm_phase phase);
     phase.raise_objection(this);
     #300;
     phase.drop_objection(this);
 endtask
 
-task A::main_phase(uvm_phase phase);
+task block_a::main_phase(uvm_phase phase);
     phase.raise_objection(this);
     #200;
     phase.drop_objection(this);
 endtask
 ```
 
-B 在 local domain：
+B 在自己的运行域里复位 100 个时间单位，随后运行 500 个时间单位。
+
 ```systemverilog
-task B::reset_phase(uvm_phase phase);
+task block_b::reset_phase(uvm_phase phase);
     phase.raise_objection(this);
     #100;
     phase.drop_objection(this);
 endtask
 
-task B::main_phase(uvm_phase phase);
+task block_b::main_phase(uvm_phase phase);
     phase.raise_objection(this);
     #500;
     phase.drop_objection(this);
 endtask
 ```
 
-时序：
+把 A、B 的日志按时间放在一起，就能看出两边什么时候在做不同的事。
+
 ```mermaid
 flowchart TD
     T0["time 0：A.reset / B.reset 开始"] --> T100["time 100：B.reset 完成，B.main 开始"]
@@ -1034,47 +689,4 @@ flowchart TD
     T500 --> T600["time 600：B.main 完成"]
 ```
 
-两个 domain 不再要求 A.reset 与 B.reset 同时完成后才一起进入 main。
-
----
-
-### 5.3.3 多 domain 中 phase 的跳转
-phase jump 只影响调用者所在 domain。
-
-```systemverilog
-task B::main_phase(uvm_phase phase);
-    phase.raise_objection(this);
-
-    #500;
-
-    if (!has_jumped) begin
-        has_jumped = 1'b1;        // 防止第二次进入 main 后重复跳转
-        phase.jump(uvm_reset_phase::get());
-    end
-
-    phase.drop_objection(this);
-endtask
-```
-
-结果：
-
-- B 所在 local domain 回到 reset。
-- A 所在 common domain 不受影响。
-- B 可第二次进入 reset 和 main。
-- A 的 reset/main 只执行一次。
-
-**domain jump 的用途**
-
-- 单个子系统局部复位。
-- 独立电源域重启。
-- 某协议 agent 的局部恢复。
-- 多时钟域不同步配置。
-
-**风险**
-
-- 跨 domain scoreboard 可能同时接收不同运行阶段的数据。
-- 共享 model 要知道每笔 transaction 属于哪个 domain/epoch。
-- 一个 domain 清 FIFO 时不能破坏另一个 domain 数据。
-- 跨 domain objection 和完成条件更难设计。
-
-domain 是高级功能，普通单时钟、统一复位平台通常无需主动拆分。
+时刻 100 到 300 之间，B 已经在执行主测试，A 还在复位。时刻 500，A 先完成了主测试，整个环境仍要等 B 到时刻 600 才能一起收尾。

@@ -1,8 +1,4 @@
-# SystemVerilog 第 3 章学习笔记：过程语句和子程序
-
-`break` 和 `continue` 控制循环，`return` 结束当前子程序。写 task 或 function 时，还要决定参数怎样传递、局部变量要保存多久。
-
----
+# SystemVerilog 第3章 过程语句和子程序
 
 ## 3.1 过程语句
 
@@ -10,12 +6,12 @@
 |------|------|------|
 | `for` 内声明变量 | 作用域仅限于循环 | `for (int i=0; i<10; i++)` |
 | `++` / `--` | 自增/自减，前缀或后缀 | `i++`, `--j` |
-| `do-while` | 先执行再判断，至少一次 | `do {...} while (cond);` |
+| `do-while` | 先执行再判断，至少一次 | `do i++; while (i < 4);` |
 | 块标签 | `begin : label` ↔ `end : label` | 提高可读性、方便调试 |
 | `continue` | 跳过本轮，进入下一轮 | 配合 `if` 使用 |
 | `break` | 终止整个循环 | 配合 `if` 使用 |
 
-### 3.1.1 基本代码示例
+以下代码先把 0 到 9 相加，再打印部分下标。可以先猜一下，输出里会出现 5、8 和 9 吗？
 
 ```systemverilog
 initial begin : example
@@ -29,7 +25,7 @@ initial begin : example
     do sum += array[j]; while (j--);
 
     // continue 和 break
-    for (int i = 0; i <= 10; i++) begin
+    for (int i = 0; i < 10; i++) begin
         if (i == 5) continue;   // 跳过 i=5
         if (i == 8) break;      // i=8 退出循环
         $display("i=%0d", i);
@@ -38,60 +34,45 @@ initial begin : example
 end : example
 ```
 
-### 3.1.2 文件读取中的应用
+累加结果是 45。第二个循环遇到 5 只跳过这一次，下一次仍然打印 6。遇到 8 就退出循环，所以 8 和 9 都没有出现。把这个区别用到文件读取里，便可以跳过空行和注释，遇到结束标记才停。
 
 ```systemverilog
 initial begin
-    bit [127:0] cmd; int file;
+    string line, cmd;
+    int file;
     file = $fopen("commands.txt", "r");
-    while (!$feof(file)) begin
-        $fscanf(file, "%s", cmd);
-        case (cmd)
-            ""    : continue;        // 空行跳过
-            "done": break;           // 结束标记
-            default: $display("cmd = %s", cmd);
-        endcase
+    if (file == 0) $fatal(1, "Cannot open commands.txt");
+    while ($fgets(line, file)) begin
+        if ($sscanf(line, "%s", cmd) != 1) continue;
+        if (cmd.getc(0) == "#") continue;
+        if (cmd == "done") break;
+        $display("cmd = %s", cmd);
     end
     $fclose(file);
 end
 ```
 
-> 📌 `continue` 跳过本轮剩余语句，`break` 立即终止循环。文件读取模式是构建可配置 testbench 的基础。
+每轮先看 `$fgets` 是否真的读到了一行，再解析第一个单词。到达文件末尾时，就不会把上一次留下的命令又执行一遍。
 
 ---
 
-## 3.2 任务、函数以及 void 函数
+## 3.2 任务、函数以及void函数
 
-### 3.2.1 task 和 function 的区别
+执行一条总线读命令，需要等授权和返回数据，用 task。拿到数据后计算校验和，可以当场返回结果，用 function。还有一类操作只打印状态，不需要返回值也不等待，这时可声明成 `function void`。
 
-| 项目 | task | function |
-|------|:---:|:---:|
-| 可以消耗时间（`#`, `@`, `wait`） | ✅ | ❌ |
-| 可以包含 `#delay` | ✅ | ❌ |
-| 可以包含 `@event` | ✅ | ❌ |
-| 可以调用 task | ✅ | ❌（fork...join_none 子线程除外） |
-| 必须有返回值 | ❌ | Verilog 中需要 |
-| 典型用途 | 驱动总线、等待事件 | 计算值、检查状态 |
-
-### 3.2.2 void 函数
-
-**void 函数（Void Function）** 没有返回值、不消耗时间，可被 task 和 function 调用。
+| 调用场景 | task | function |
+|---|---|---|
+| 等时钟、延时、等待条件成立 | 可以 | 函数自身不能挂起 |
+| 在表达式中使用结果 | 通过参数带回 | 有返回值的函数可直接参与运算 |
+| 从普通函数中直接调用 | 不可以 | 可以 |
 
 ```systemverilog
-function void print_state();   // [1] void function：不返回值，只做副作用
-    $display("@%0t: state = %s", $time, cur_state.name());  // [2] 打印枚举名
+function void print_state();
+    $display("@%0t: state = %s", $time, cur_state.name());
 endfunction
 ```
 
-| 写成 task | 写成 void function |
-|----------|-------------------|
-| 不能被 function 调用 | 可以被 task 和 function 调用 |
-| 语义上可能消耗时间 | 明确表示不消耗时间 |
-| 灵活性较差 | 灵活性更好 |
-
-> 📌 建议：所有不消耗时间的调试子程序都定义成 `function void`，不要用 `task`。
-
-### 3.2.3 忽略函数返回值
+假设上面的 `cur_state` 是一个枚举变量，`name()` 返回状态名，外层的 `print_state()` 只负责打印。对有返回值的函数，如果确实不需要返回值，可以显式丢弃。下面举例说明语法，解析输入文件时通常要保留扫描结果，像 3.1 那样判断读取是否成功。
 
 ```systemverilog
 void'($fscanf(file, "%d", value));  // 显式告诉编译器：我不关心返回值
@@ -101,20 +82,11 @@ void'($fscanf(file, "%d", value));  // 显式告诉编译器：我不关心返�
 
 ## 3.3 任务和函数概述
 
-### 3.3.1 去掉 begin...end
+### 3.3.1 在子程序中去掉begin...end
 
 `task...endtask` 和 `function...endfunction` 已能界定子程序边界，内部 `begin...end` 可选。
 
 ```systemverilog
-// ❌ Verilog-1995 风格
-task multiple_lines;
-    begin
-        $display("First line");
-        $display("Second line");
-    end
-endtask
-
-// ✅ SystemVerilog 风格
 task multiple_lines;
     $display("First line");
     $display("Second line");
@@ -125,26 +97,15 @@ endtask : multiple_lines
 
 ## 3.4 子程序参数
 
-### 3.4.1 C 语言风格的参数声明
+### 3.4.1 C语言风格的子程序参数
+
+早期写法把参数方向和数据类型分别写在任务里。把方向、类型和名字并排放在括号中，读调用处时就知道哪个参数带进来，哪个参数带回去。
 
 ```systemverilog
-// ❌ Verilog-1995：重复声明（方向 + 类型 + 名称）
-task mytask2;
-    output [31:0] x;
-    reg    [31:0] x;
-    input  y;
-endtask
-
-// ✅ SystemVerilog：C 风格（方向和类型合并）
-task mytask1(output logic [31:0] x, input logic y);
+task automatic expand(output logic [31:0] x, input logic y);
+    x = {32{y}};
 endtask
 ```
-
-| 优点 | 说明 |
-|------|------|
-| 更简洁 | 不用重复声明方向和类型 |
-| 更清晰 | 参数在子程序头部一目了然 |
-| 更接近 C | 便于有软件背景的人理解 |
 
 ### 3.4.2 参数的方向
 
@@ -162,21 +123,16 @@ task T3(input logic a, b, output bit [15:0] u, v);
 endtask
 ```
 
-⚠️ **强烈建议**：始终明确写出所有参数的类型和方向，不要依赖默认规则（见 3.4.6 节的陷阱）。
+这里 b 沿用了 a 的方向和类型，v 沿用了 u 的声明。最常见的误读出现在方向由 ref 切回 input 时，见 3.4.6。
 
-### 3.4.3 ref 参数 — 引用传递
+### 3.4.3 高级的参数类型
 
-传统 `input`/`output`/`inout` 本质是复制：调用时复制进去，结束时复制回来。对大数组，复制开销很大。
+`input` 在调用时取一份值，`output` 在返回时写回，`inout` 两个时刻都要复制。`ref` 则直接引用实参变量，函数里写入，调用者就能看到。`ref` 的实参和形参类型需要匹配，子程序还要有自动存储期。
 
-| 传递方式 | 行为 | 开销 |
-|---------|------|------|
-| 默认（值传递） | 复制整个数组到堆栈 | 大数组性能差 |
-| `ref`（引用传递） | 传递地址，直接操作原数组 | 零拷贝 |
-| `const ref`（只读引用） | 传递地址但不能修改 | 零拷贝 + 安全 |
+例如一大段数据只拿来算校验和，可以用 `const ref` 表达只读的意图。清空原数组则需要可写引用。
 
 ```systemverilog
-// const ref：只读引用，传递大数组零开销
-function void print_checksum(const ref bit [31:0] a[]);
+function automatic void print_checksum(const ref bit [31:0] a[]);
     bit [31:0] checksum = 0;
     for (int i = 0; i < a.size(); i++)
         checksum ^= a[i];
@@ -184,26 +140,16 @@ function void print_checksum(const ref bit [31:0] a[]);
 endfunction
 
 // ref：需要修改数组时使用
-function void clear_array(ref int a[]);
+function automatic void clear_array(ref int a[]);
     foreach (a[i])
         a[i] = 0;
 endfunction
 ```
 
-| 场景 | 推荐参数类型 |
-|------|------------|
-| 小整数输入 | `input` |
-| 大数组只读 | `const ref` |
-| 大数组需要修改 | `ref` |
-| 需要返回多个值 | `output` 或 `ref` |
-| 多线程中希望立即看到变量变化 | `ref` |
-
-### 3.4.4 ref 在多线程中的应用
-
-`ref` 参数变化可以被其他线程**立刻**看到，无需等任务结束：
+教材还给出一个总线读的例子。任务取到数据以后，还要等 grant 撤销才算结束。若另一个线程想在数据改变时就开始处理，ref 和 output 的差别就能在波形上看出来。
 
 ```systemverilog
-task bus_read(input logic [31:0] addr, ref logic [31:0] data);
+task automatic bus_read(input logic [31:0] addr, ref logic [31:0] data);
     bus.request = 1'b1;
     @(posedge bus.grant) bus.addr = addr;
     @(posedge bus.enable) data = bus.data;  // data 一变化，外部 @data 立即触发
@@ -214,96 +160,67 @@ endtask
 logic [31:0] addr, data;
 initial fork
     bus_read(addr, data);     // ref 让 data 变化立即可见
-    thread2: begin
+    begin : thread2
         @data;                // 不等任务结束就能触发
         $display("Read %h from bus", data);
     end
 join
 ```
 
-| ref vs output | 外部何时看到变化 |
-|--------------|:---:|
-| `output` 参数 | 任务结束后 |
-| `ref` 参数 | 任务内一修改，立即可见 |
+假设 enable 在 20 ns 到来、grant 到 30 ns 才撤销。若这次数据和原值不同，`@data` 在 20 ns 就能触发。把 data 改成 output，调用方要等任务在 30 ns 返回。连续两笔读到相同数据时，`@data` 不会触发，所以真正统计读次数还需要观察有效信号。
 
-### 3.4.5 参数的缺省值
+### 3.4.4 参数的缺省值
 
 ```systemverilog
-function void print_checksum(
-    ref   bit [31:0] a[],
-    input bit [31:0] low  = 0,         // 缺省值 0
-    input int        high = -1          // -1 表示"到最后"
+function automatic void sum_range(
+    const ref bit [31:0] a[],
+    input int low = 0,
+    input int high = -1
 );
-    if (high == -1 || high >= a.size())
-        high = a.size() - 1;
-
     bit [31:0] checksum = 0;
+    if (high == -1 || high >= a.size()) high = a.size() - 1;
     for (int i = low; i <= high; i++)
         checksum += a[i];
     $display("checksum = %0d", checksum);
 endfunction
 ```
 
-调用：
+对同一个动态数组 a，以下三次调用分别处理整个数组、中间三项和从第 1 项开始的后缀。这里假定 a 至少有五项。
 
 ```systemverilog
-print_checksum(a);          // 全部元素（使用缺省值）
-print_checksum(a, 2, 4);    // a[2:4]
-print_checksum(a, 1);       // 从 1 开始到最后
-print_checksum(a, , 2);     // a[0:2]（low 用缺省值）
+sum_range(a);
+sum_range(a, 2, 4);
+sum_range(a, 1);
 ```
 
-> 📌 用 `-1` 作为缺省值判断"调用时是否指定了该参数"是个好技巧。
+### 3.4.5 采用名字进行参数传递
 
-### 3.4.6 采用名字进行参数传递
+如果只想指定上界，写 `sum_range(.a(a), .high(2));` 就保留了 low 的默认值。遇到好几个类型相同的参数，写清名字还能减少把上下界传反的机会。
 
-```systemverilog
-task many(input int a = 1, b = 2, c = 3, d = 4);
-    $display("%0d %0d %0d %0d", a, b, c, d);
-endtask
-
-initial begin
-    many(6, 7, 8, 9);       // 6  7  8  9 — 指定所有
-    many();                  // 1  2  3  4 — 全用缺省
-    many(.c(5));             // 1  2  5  4 — 只指定 c
-    many(, 6, .d(8));        // 1  6  3  8 — 混合方式
-end
-```
-
-| 建议 | 说明 |
-|------|------|
-| 参数很少 | 位置传参 |
-| 参数很多 | 名字传参更清晰 |
-| 参数有默认值 | 名字传参更明确 |
-
-### 3.4.7 常见的代码错误 — 参数继承陷阱
+### 3.4.6 常见的代码错误
 
 ```systemverilog
-// ❌ 错误：a 和 b 继承了前一个参数的 ref 方向
-task sticky(ref int array[50], int a, b);
-    // a 和 b 变成了 ref int！
-    // 编译器不会警告，但对简单 int 用 ref 无必要且低效
-endtask
-
-// ✅ 正确：明确指定所有参数的方向
-task sticky(ref int array[50], input int a, b);
+// 这两行是两种备选声明
+// task automatic sticky(ref int array[50], int a, b);
+task automatic sticky(ref int array[50], input int a, b);
+    for (int i = a; i <= b; i++) array[i] = 0;
 endtask
 ```
 
-> ⚠️ 只要参数列表中出现了非默认方向或非默认类型，后面的参数都建议显式写方向和类型。
+第一行即便在 a 前面写了 int，也没有改变上一项的 ref 方向。若调用 `sticky(buf, 2, 4)`，常量 2 和 4 不能作为可写引用。补上 input 后，只有 buf 需要传入实际变量。
 
 ---
 
 ## 3.5 子程序的返回
 
-### 3.5.1 return 语句
+### 3.5.1 返回（return）语句
 
 task 和 function 都可以使用 `return`。
 
 ```systemverilog
 // task 中提前返回
-task load_array(int len, ref int array[]);
-    if (len <= 0) begin
+task automatic load_array(input int len, ref int array[]);
+    if (len <= 0 || len > array.size()) begin
         $display("Bad len");
         return;                    // 提前退出
     end
@@ -311,29 +228,21 @@ task load_array(int len, ref int array[]);
         array[i] = i;
 endtask
 
-// function 中返回值
-function bit transmit();
-    // ... 发送处理 ...
-    return ~ifc.cb.error;          // 返回状态：0=error
+function automatic bit success(input logic err);
+    return err === 1'b0;
 endfunction
 ```
 
-| 场景 | 作用 |
-|------|------|
-| 检测到错误 | 提前退出 |
-| 减少嵌套 | 不用把后续代码全包进 else |
-| 函数返回值 | 直接返回表达式 |
+长度不合适时，任务用一个空的 `return;` 提前结束，后面的循环不会执行。函数还要把值带回去。这里错误信号明确为 0 才返回成功。
 
 ### 3.5.2 从函数中返回一个数组
 
-三种方式：
-
-**方式一：typedef 数组类型（有拷贝开销，适合小数组）**
+若校验函数的输出有五项，可以先用 typedef 给整个数组命名，再把这个类型用作函数返回类型。
 
 ```systemverilog
 typedef int fixed_array5[5];
 
-function fixed_array5 init(input int start);
+function automatic fixed_array5 init(input int start);
     foreach (init[i])
         init[i] = i + start;
 endfunction
@@ -346,95 +255,65 @@ initial begin
 end
 ```
 
-**方式二：ref 参数（无拷贝开销，推荐）**
+上例把新数组赋给 f5，得到 5 到 9。若想就地填写已经存在的数组，可以把它作为引用传入。
 
 ```systemverilog
-function void init(ref int f[5], input int start);
+function automatic void fill_array(ref int f[5], input int start);
     foreach (f[i])
         f[i] = i + start;
 endfunction
 
 initial begin
     int fa[5];
-    init(fa, 5);                 // 直接修改 fa，零拷贝
+    fill_array(fa, 5);
 end
 ```
-
-**方式三：包装到类中返回句柄**（见第 5 章）
-
-| 方式 | 拷贝开销 | 适用场景 |
-|------|:---:|------|
-| typedef + 返回值 | 有 | 小数组 |
-| ref 参数 | 无 | 大数组（推荐） |
-| 类 + 句柄 | 无 | 面向对象场景 |
 
 ---
 
 ## 3.6 局部数据存储
 
-### 3.6.1 静态存储 vs 自动存储
+### 3.6.1 自动存储
 
-| 存储类型 | 行为 | 多线程安全 |
-|---------|------|:---:|
-| 静态（默认） | 所有调用共享同一份变量 | ❌ |
-| automatic | 每次调用有独立的变量副本 | ✅ |
+假设同一个任务要被两个进程同时调用，第一次等 10 ns，第二次只等 2 ns。两个进程需要各自记住编号和延时。
 
-### 3.6.2 automatic 的作用
 ```systemverilog
-program automatic test;   // [1] automatic：task 内变量动态存储
-
-    task wait_for_mem(input [31:0] addr, expected_data, output success);
-        while (bus.addr !== addr)   // [2] 等待地址变化到目标值
-            @(bus.addr);
-        success = (bus.data == expected_data);  // [3] 检查数据是否匹配
+module delays;
+    timeunit 1ns;
+    timeprecision 1ps;
+    task automatic show_after(input int id, input time delay_time);
+        #(delay_time);
+        $display("%0d ns id=%0d", $time, id);
     endtask
-endprogram
+    initial fork
+        show_after(1, 10ns);
+        show_after(2, 2ns);
+    join
+endmodule
 ```
 
-如果不加 `automatic`，多线程同时调用 `wait_for_mem` 会共享参数，第二次调用会覆盖第一次调用的参数，导致阻塞条件永远无法触发。
+第二次调用先结束，2 ns 打印 id 2，10 ns 打印 id 1。模块里默认静态的任务会共享形参和局部变量，两次调用可能相互覆盖。声明成 automatic，每次调用就各有一份。类的方法默认具有自动存储期。
 
-> 📌 测试平台的 `program` 建议一律写成 `program automatic`。
-
-### 3.6.3 变量初始化的静态陷阱
+### 3.6.2 变量的初始化
 
 ```systemverilog
-// ❌ 漏洞：静态存储下局部变量在仿真开始时只初始化一次
-program initialization;
-    task check_bus;
-        repeat (5) @(posedge clock);
-        if (bus_cmd == 'READ) begin
-            logic [7:0] local_addr = addr << 2;  // 只在仿真开始时初始化一次！
-            $display("Local Addr = %h", local_addr);
-        end
-    endtask
-endprogram
+task automatic log_addr(input logic [7:0] addr);
+    static int calls = 0;
+    logic [7:0] local_addr = addr << 2;
+    calls++;
+    $display("call=%0d addr=%h", calls, local_addr);
+endtask
 ```
 
-**两种修复方式：**
-
-```systemverilog
-// ✅ 方式1：program 声明为 automatic
-program automatic initialization;
-    // 局部变量每次进入时都会被重新初始化
-endprogram
-
-// ✅ 方式2：分离声明和初始化
-logic [7:0] local_addr;
-local_addr = addr << 2;    // 每次进入都会重新执行赋值语句
-```
-
-| 修复方式 | 说明 |
-|---------|------|
-| `program automatic` | 所有变量变成动态存储 |
-| 分离声明和赋值 | 不在声明语句中给初值，每次进入时单独赋值 |
+连续调用 `log_addr(1)` 和 `log_addr(2)`，会打印第 1 次地址 04、第 2 次地址 08。`calls` 只初始化一次，`local_addr` 则在每次进入任务时重新计算。若需要每次都重新取值，也可以把声明和赋值分成两行。
 
 ---
 
 ## 3.7 时间值
 
-### 3.7.1 timeunit 和 timeprecision
+### 3.7.1 时间单位和精度
 
-替代传统的 `` `timescale`` 编译指令：
+在模块里写明时间单位和时间精度，读代码时就能直接换算每一次延时。下面的四个延时依次执行，所以打印出来的是累积时间。
 
 ```systemverilog
 module timing;
@@ -452,55 +331,30 @@ module timing;
 endmodule
 ```
 
-### 3.7.2 带单位的时间值
+### 3.7.2 时间参数
+
+在上面的模块中，`#1` 和 `#1ns` 等价。把延时传给另一个模块的任务时，调用点带上单位更容易核对。`$timeformat(-9, 3, "ns", 8)` 指定时间的显示单位、小数位数、后缀和最小宽度，显示格式不会改变事件的调度时刻。
+
+### 3.7.3 时间和变量
 
 ```systemverilog
-#1ns;         // 延时 1 纳秒
-#20ps;        // 延时 20 皮秒
-#0.1ns;       // 延时 0.1 纳秒
-```
-
-### 3.7.3 $timeformat 参数
-
-```systemverilog
-$timeformat(-9, 3, "ns", 8);
-```
-
-| 参数 | 含义 |
-|------|------|
-| `-9` | 显示单位为 ns |
-| `3` | 小数点后 3 位 |
-| `"ns"` | 时间后缀字符串 |
-| `8` | 最小显示宽度 |
-
-### 3.7.4 time 和 real 时间变量
-
-```systemverilog
-`timescale 1ps / 1ps
-module ps;
+module measure;
+    timeunit 1ns;
+    timeprecision 1ps;
     initial begin
-        real rdelay = 800fs;   // real：0.800 精确存储
-        time tdelay = 800fs;   // time：舍入后得 1（64位整数）
-
-        $timeformat(-15, 0, "fs", 5);
-        #r delay;               // 时延舍入为 1ps
-        $display("%t", rdelay); // "800fs" → real 保持精度
-        #t delay;               // 时延再次为 1ps
-        $display("%t", tdelay); // "1000fs" → time 已舍入为 1
+        time whole;
+        realtime fraction;
+        whole = 2.4ns;
+        fraction = 2.4ns;
+        $display("%0d %0.1f", whole, fraction); // 2 2.4
+        #2.4ns;
+        $display("%0d %0.1f", $time, $realtime); // 2 2.4
     end
 endmodule
 ```
 
-| 变量类型 | 小数精度 | 说明 |
-|---------|:---:|------|
-| `time`（64位整数） | ❌ 舍入 | 按时间精度舍入，丢失小数值 |
-| `real`（实数） | ✅ 保留 | 保持小数精度 |
+`time` 以整数存储当前作用域时间单位下的数值，`realtime` 可以保留小数。实际调度还会受到时间精度的限制。
 
-### 3.7.5 $time vs $realtime
+### 3.7.4 $time与$realtime的对比
 
-| 系统函数 | 返回类型 | 特点 |
-|---------|---------|------|
-| `$time` | 64 位整数 | 按时间精度舍入，无小数部分 |
-| `$realtime` | 实数 | 带小数部分的完整时间值 |
-
-> 📌 测试平台需要精确时间（例如统计延时）时，优先使用 `$realtime`。
+上例的仿真已经走到 2.4 ns。`$time` 给出以 ns 表示的整数，`$realtime` 能返回 2.4。若在两个时钟沿之间测延迟，用两个 realtime 变量记录起止时刻再相减，可以避免两次整数舍入引入误差。

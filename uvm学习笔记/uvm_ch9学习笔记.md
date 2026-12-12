@@ -1,129 +1,78 @@
-# UVM实战 第 9 章学习笔记：UVM 中代码的可重用性
+# UVM实战 第9章 UVM中代码的可重用性
 
-在已有 driver 中插入一次错误注入，可以在驱动流程里预留 callback。如果测试要换用另一种 driver 实现，可以使用 factory override。模块级 env 接入芯片平台时，还要重新连接接口和寄存器模型。
+## 9.1 callback机制
 
----
+### 9.1.1 广义的callback函数
 
-## 9.0 本章定位
-
-| 章节 | 核心问题 |
-|------|----------|
-| 9.1 | callback 如何在不修改组件源码时插入行为 |
-| 9.2 | 如何把不同的测试场景拆成可组合的 sequence |
-| 9.3 | 参数化类如何适配类型、地址和数据位宽 |
-| 9.4 | 模块级 env 如何迁移到芯片级验证平台 |
-可重用性有多个层次：
-
-```text
-同一测试中的函数复用
-        |
-同一项目中的 sequence/component 复用
-        |
-不同项目之间的 env/VIP 复用
-        |
-模块级环境进入芯片级验证
-```
-
-越往后，对接口稳定性、配置能力和层次边界的要求越高。
-
-### 按修改内容选择扩展方式
-
-- 在组件的固定步骤插入一段行为，用 callback。
-- 替换一个通过 factory 创建的实例，用 factory override。
-- 安排激励的先后顺序和接口间的配合，用 sequence。
-- 参数化类解决静态类型或位宽差异，运行时开关更适合配置对象。
-- 将 block env 接入 chip 时，保留模块内部的连接，在芯片层重新连接接口和寄存器模型。
-
----
-
-## 9.1 callback 机制
-
-### 9.1.1 广义的 callback 函数
-callback 是框架在预定时机主动调用用户扩展逻辑。
-SystemVerilog 的 `post_randomize()` 是最简单的 callback。
-手工计算 CRC：
+在发包前先随机生成载荷，再根据载荷计算 CRC。若每次都由调用者亲自做这两步，少写最后一行，报文内容就变了，校验值却还停在上一次。
 
 ```systemverilog
 my_transaction tr;
 tr = new("tr");
-assert(tr.randomize());
+if (!tr.randomize()) `uvm_fatal("TR", "randomization failed")
 // 每次随机化后都必须记得调用，容易遗漏。
 tr.crc = tr.calc_crc();
 ```
 
-使用 `post_randomize()`：
+`post_randomize` 正好会在随机化成功后执行。下面只保留载荷和校验字段，用一个按字节处理的 CRC-32 例子来观察回调时机。这里的校验只覆盖载荷，完整以太网帧的校验还要包括帧头。
 
 ```systemverilog
 class my_transaction extends uvm_sequence_item;
     rand byte payload[];
-         bit [31:0] crc;
+    constraint size_c { payload.size() inside {[46:1500]}; }
+    bit [31:0] crc;
+    `uvm_object_utils(my_transaction)
+    function new(string name = "my_transaction");
+        super.new(name);
+    endfunction
+
+    function bit [31:0] calc_crc();
+        bit [31:0] c = '1;
+        foreach (payload[i]) begin
+            c ^= {24'b0, payload[i]};
+            repeat (8)
+                c = (c >> 1) ^ (c[0] ? 32'hEDB88320 : 32'b0);
+        end
+        return ~c;
+    endfunction
     function void post_randomize();
-        super.post_randomize();
         // randomize 成功后由语言自动回调。
-        crc = calc_crc(payload);
+        crc = calc_crc();
     endfunction
 endclass
 ```
 
-优点：
-- 调用时机固定。
-- 用户不会忘记执行公共后处理。
-- 随机化与派生字段维护封装在类内部。
-UVM 中的广义 callback 还包括：
-- sequence 的 `pre_body()`、`post_body()`。
-- sequence 的 `pre_do()`、`mid_do()`、`post_do()`。
-- phase 方法。
-- report catcher 等框架扩展点。
-广义 callback 与 UVM 专用 callback 机制的共同思想是“控制反转”。
-
-```text
-ordinary call : user code calls library
-callback      : library/framework calls user extension
-```
+谁来调用 `post_randomize`？这里由 SystemVerilog 在约定的时机调用，使用者只要写好函数体。这就是一种回调。前面遇到的 `pre_body`、`post_body` 也有相似之处，只是负责调用它们的是 UVM。
 
 ---
 
-### 9.1.2 callback 机制的必要性
-验证平台开发者无法预知所有使用者需求。
-成熟 VIP 的 driver 在发送 transaction 前，用户可能希望：
-- 写入包序号。
-- 修改最后几个字节。
-- 截短数据包。
-- 注入 CRC 错误。
-- 发送特殊前导码。
-- 记录协议统计信息。
-- 根据外部状态调整字段。
-若没有扩展点，用户只能：
-- 修改 VIP 源码。
-- 派生并 factory override 整个 driver。
-- 复制 driver 后自行维护。
-callback 允许 VIP 预留局部插入点：
+### 9.1.2 callback机制的必要性
+
+开发一个可复用的接口验证组件（VIP）时，很难预先知道使用者会在发包前做什么。给某一路报文编号、故意改坏校验、记录第一帧的发送时刻，三件事需要的位置很相近，却不会在所有测试里同时开启。
+把一次发送按时间展开，就能看出适合预留回调的位置。
 
 ```text
-driver stable flow
-    get req
+一次发送
+    取得 req
        |
-    pre_tran callbacks   <- user extension
+    pre_tran      ← 写入调试序号，更新校验
        |
-    drive packet
+    驱动报文
        |
-    post_tran callbacks  <- user extension
+    post_tran     ← 记录发送完成时间
        |
     item_done
 ```
 
-callback 适合“小范围行为差异”。
-若整个算法和生命周期都改变，factory override 更清晰。
+下面先实现发送前的 `pre_tran`。没有安装回调时，driver 照旧发包。
 
 ---
 
-### 9.1.3 UVM 中 callback 机制的原理
-仅定义一个 virtual 方法不够。
-假设从 `my_driver` 派生 `new_driver` 并重写 `pre_tran()`，但验证平台仍实例化 `my_driver`，新方法不会运行。
-UVM callback 引入两个角色：
-1. callback 基类，声明扩展方法。
-2. callback pool，保存某个组件实例对应的 callback 对象。
-概念执行：
+### 9.1.3 UVM中callback机制的原理
+
+假设从 `my_driver` 派生一个新类，重写 `pre_tran`。如果测试里创建的仍然是旧的 `my_driver`，重写的代码就不会执行。
+
+也可以让扩展动作保存在单独的回调对象里，再把对象登记到指定的 driver 上。driver 取到报文时，顺着自己这份列表调用每个回调的 `pre_tran`。把这一步写成伪代码，大致是下面这样。
 
 ```systemverilog
 foreach (callback_pool[i]) begin
@@ -132,27 +81,18 @@ foreach (callback_pool[i]) begin
 end
 ```
 
-结构：
-
-```text
-my_driver instance
-       |
-callback pool for this driver
-       |-- callback object 0
-       |-- callback object 1
-       `-- callback object 2
-```
-
-一个组件实例可注册多个 callback。
-同一 callback 类型也可分别添加到不同 driver 实例。
+这样，输入端口 0 可以同时安装编号和统计回调，端口 1 仍按原来的方式发包。若两路都要从 1 独立计数，就分别创建两个回调对象。
 
 ---
 
-### 9.1.4 callback 机制的使用
+### 9.1.4 callback机制的使用
 
-**第一步：定义 callback 基类**
+**定义回调基类**
+
+下面几个类放在同一作用域。由于回调的参数里先用到了 `my_driver`，先声明这个类型，随后再给出完整定义。
 
 ```systemverilog
+typedef class my_driver;
 class driver_callback extends uvm_callback;
     `uvm_object_utils(driver_callback)
     function new(string name = "driver_callback");
@@ -167,11 +107,9 @@ class driver_callback extends uvm_callback;
 endclass
 ```
 
-必须从 `uvm_callback` 派生。
-扩展方法必须声明为 virtual。
-传入 driver 句柄可访问上下文；`ref tr` 允许 callback 修改原 transaction。
+这里的虚任务默认什么也不做，用户在派生类里写具体动作。`drv` 用来访问当前 driver。对象句柄按值传递就可以改对象的成员，`ref` 还允许回调把调用者的句柄换成另一个对象。
 
-**第二步：声明 callback pool**
+**声明可安装到 driver 的回调类型**
 
 ```systemverilog
 typedef uvm_callbacks #(
@@ -180,26 +118,21 @@ typedef uvm_callbacks #(
 ) driver_callback_pool;
 ```
 
-第一个参数是使用 callback 的组件类型。
-第二个参数是 callback 基类类型。
-
-**第三步：在 driver 中注册 callback 类型**
+**在 driver 中注册**
 
 ```systemverilog
 class my_driver extends uvm_driver #(my_transaction);
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(my_driver)
     `uvm_register_cb(my_driver, driver_callback)
-    // ...
+    extern virtual task main_phase(uvm_phase phase);
+    extern virtual task drive_one_pkt(my_transaction tr);  // 任务体沿用原有驱动代码
 endclass
 ```
 
-如果 callback 类定义在 driver 之后，可先前向声明：
-
-```systemverilog
-typedef class driver_callback;
-```
-
-**第四步：在扩展点执行 callback**
+**在拿到请求之后执行回调**
 
 ```systemverilog
 task my_driver::main_phase(uvm_phase phase);
@@ -217,28 +150,27 @@ task my_driver::main_phase(uvm_phase phase);
 endtask
 ```
 
-宏参数：
+`uvm_register_cb` 声明哪种组件能安装哪一类回调。真正调用它们的是 `uvm_do_callbacks`。把这个宏放在 `drive_one_pkt` 前面，回调对载荷的改动就会反映在这次发送中。
 
-| 参数 | 含义 |
-|------|------|
-| `my_driver` | 调用 callback 的组件类型 |
-| `driver_callback` | callback 基类类型 |
-| `pre_tran(this, req)` | 具体回调方法及实参 |
-到这里属于 VIP/平台开发者的工作。
-
-**第五步：用户实现具体 callback**
+**写入调试序号**
 
 ```systemverilog
 class append_id_callback extends driver_callback;
+    function new(string name = "append_id_callback");
+        super.new(name);
+    endfunction
     `uvm_object_utils(append_id_callback)
     int unsigned packet_id;
     virtual task pre_tran(
         my_driver drv,
         ref my_transaction tr
     );
+        if (tr == null) `uvm_fatal("CB", "missing transaction")
+        if (tr.payload.size() == 0) `uvm_fatal("CB", "empty payload")
         packet_id++;
         // 在驱动前写入调试序号。
-        tr.payload[tr.payload.size()-1] = packet_id;
+        tr.payload[tr.payload.size()-1] = packet_id[7:0];
+        tr.crc = tr.calc_crc();
         `uvm_info("CALLBACK",
                   $sformatf("append packet id %0d", packet_id),
                   UVM_MEDIUM)
@@ -246,50 +178,39 @@ class append_id_callback extends driver_callback;
 endclass
 ```
 
-**第六步：实例化并加入 pool**
+**给指定的 driver 安装回调**
 
 ```systemverilog
-function void my_test::connect_phase(uvm_phase phase);
-    append_id_callback cb;
+// 以下成员写在 my_test 类内
+append_id_callback cb;
+function void connect_phase(uvm_phase phase);
     super.connect_phase(phase);
     cb = append_id_callback::type_id::create("cb");
-    // 只挂到指定 driver 实例。
     driver_callback_pool::add(env.i_agt.drv, cb);
 endfunction
 ```
 
-必须在 driver 首次执行扩展点之前完成 add。
-通常可在 build、connect 或 start_of_simulation 阶段安装。
+发包之前安装好这个回调，第 37 个包的末尾就会出现 `8'h25`。这里改的是最后一个载荷字节，包长保持不变，CRC 随之重算。8 位序号每 256 个包就会重复，较长的测试可以再对照日志中的完整计数。
 
-**callback 删除**
-需要取消时：
+不再需要编号时，使用同一个 driver 句柄和回调对象删除注册。
 
 ```systemverilog
-// 从指定 driver 的 pool 中移除这个 callback 实例；之后不再执行它。
 driver_callback_pool::delete(env.i_agt.drv, cb);
 ```
 
-动态添加/删除要考虑并发执行时机，不要在遍历 pool 的同时随意修改。
-
-**多 callback 顺序**
-若同一 driver 挂多个 callback，执行顺序会影响结果。
-例如：
-
-```text
-callback A: calculate CRC
-callback B: corrupt payload
-```
-
-与反向顺序得到不同 CRC。
-有顺序依赖时应明确设计并记录，不要让多个 callback 隐式修改同一字段。
+若同时安装两个回调，顺序也会影响结果。比如先写序号再计算 CRC，得到一帧带序号的正常包。若先计算 CRC 再改最后一个字节，接收端算出的 CRC 就可能与帧尾不符。测试是要跟踪正常流量，还是要故意注错，决定了这两个动作该怎样排。
 
 ---
 
-### 9.1.5 子类继承父类的 callback 机制
+### 9.1.5 子类继承父类的callback机制
+
 从已有 driver 派生新 driver 时，希望继续使用针对父类注册的 callback。
 
 ```systemverilog
 class new_driver extends my_driver;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(new_driver)
     // 告诉 callback 系统：new_driver 的 callback 超类型是 my_driver。
     `uvm_set_super_type(new_driver, my_driver)
@@ -297,7 +218,7 @@ class new_driver extends my_driver;
 endclass
 ```
 
-新 driver 中仍调用父类 callback 类型：
+如果派生类继续使用父类的 `main_phase`，原来的回调点就还在。若要重写这个任务，在新任务里保留原有调用。
 
 ```systemverilog
 `uvm_do_callbacks(
@@ -307,49 +228,17 @@ endclass
 )
 ```
 
-这样旧测试中添加到 callback pool 的对象仍能用于新一代 driver。
-价值：
-- 旧 case 无需修改。
-- 新平台扩展 driver 功能。
-- callback 扩展契约保持兼容。
-注意：
-- 子类必须满足父 callback 对组件接口的假设。
-- 若 callback 强依赖父类内部实现，继承后仍可能失效。
-- callback API 应使用稳定、受保护的公开方法。
+`uvm_set_super_type` 登记继承关系，执行回调仍要靠任务里的宏。换了 driver 后看不到编号时，可以先查新任务是否真的执行到了这个位置。
 
 ---
 
-### 9.1.6 使用 callback 实现所有测试用例
-理论上可以把 transaction 生成、objection 和驱动流程都放入 callback。
+### 9.1.6 使用callback函数/任务来实现所有的测试用例
 
-```systemverilog
-class all_in_one_callback extends uvm_callback;
-    virtual task run(my_driver drv, uvm_phase phase);
-        phase.raise_objection(drv);
-        // 生成激励并直接调用 driver。
-        // 技术上可行，但 callback 承担了 sequence 和 test 的职责。
-        phase.drop_objection(drv);
-    endtask
-endclass
-```
+想用 callback 实现“先复位，再配置，两路并行发包”也能写出来，但调用回调的时机取决于 driver 什么时候取到请求。若第一笔请求本身就要等回调生成，driver 会一直停在 `get_next_item`。
 
-教材不推荐用 callback 取代 sequence。
-原因与“只重载 driver 实现所有 case”类似：
-- 激励生成与驱动再次耦合。
-- 失去 sequencer 仲裁。
-- 失去嵌套 sequence 复用。
-- 多接口同步困难。
-- callback 变成隐藏的主控制流。
-正确定位：
+把复位、配置和发送顺序放回第 6 章的 virtual sequence，把报文编号留在 `pre_tran`，两段代码就都能在合适的时刻执行。
 
-```text
-sequence : 描述主要测试流程
-callback : 在稳定流程的特定点插入小变化
-```
-
----
-
-### 9.1.7 callback、sequence 和 factory 的选择
+### 9.1.7 callback机制、sequence机制和factory机制
 
 | 变化需求 | 推荐机制 |
 |----------|----------|
@@ -358,38 +247,28 @@ callback : 在稳定流程的特定点插入小变化
 | 在稳定 driver 流程中插入少量动作 | callback |
 | 整体替换 driver/model/monitor 算法 | factory override |
 | 修改简单参数 | config object/config_db |
-callback 的优势：
-- 不替换整个组件。
-- 可同时安装多个扩展。
-- 可以精确绑定某个组件实例。
-- 很适合第三方 VIP 的用户钩子。
-factory 的优势：
-- 完整实现替换更清晰。
-- 派生类拥有明确类型和生命周期。
-- 不需要在原类中预留每个 callback 点。
-sequence 的优势：
-- 激励逻辑可组合。
-- sequencer 提供仲裁。
-- virtual sequence 支持系统同步。
+
+例如要让第 5 帧 CRC 出错，可以让 sequence 生成这笔特殊请求。如果要查看已有 VIP 最后实际送出的帧，可以在它提供的回调点上记录。若改动涉及整个采样时序，预留的回调点又不够，用 factory 换掉 monitor 更直接。
 
 ---
 
 ## 9.2 功能的模块化：小而美
 
-### 9.2.1 Linux 的设计哲学：小而美
-把验证代码按职责拆开后，可以单独测试各个部分，也可以在不同场景下重新组合。
-- 一个 sequence 对应一个清晰场景。
-- 一个 function 完成一个明确计算。
-- 一个 callback 修改一个局部行为。
-- 一个配置对象保存一组相关参数。
-- component 只承担所属层次职责。
-多个场景共用的步骤可提取为基类方法、工具函数或共享 sequence。
+### 9.2.1 Linux的设计哲学：小而美
+
+在 Linux 中，按行筛选和统计行数可以交给两个工具，前一个的输出就是后一个的输入。比如从一份仿真日志里找出包含 `append packet id` 的记录，再数数有多少行。
+
+```bash
+grep 'append packet id' sim.log | wc -l
+```
+
+同样，验证环境中可以让一个 sequence 生成正常流量，让回调给报文编号，让 monitor 记录输出。下一次只想拿掉编号时，取消那个回调即可。
 
 ---
 
-### 9.2.2 小而美与 factory 机制的重载
-不要在一个类中用大量 if/else 处理所有项目、协议和异常。
-不推荐：
+### 9.2.2 小而美与factory机制的重载
+
+假设同一个驱动任务要兼容几个项目，最初可能只写了几条分支。
 
 ```systemverilog
 if (mode == NORMAL)
@@ -402,7 +281,7 @@ else if (mode == SPECIAL_PROJECT_B)
     run_project_b();
 ```
 
-可以设计小型派生类：
+如果第二个项目连握手时序也不同，原来每个分支里就会有一套相似的驱动过程。可以把共同的接口操作放在基类，变化的部分交给不同的派生类。
 
 ```text
 base_driver
@@ -412,33 +291,15 @@ base_driver
 ```
 
 由 test 用 factory 选择需要的实现。
-适用前提：
-- 各行为具有明确语义。
-- 公共流程能留在基类。
-- 派生类只覆盖少量 virtual 方法。
-- 类型数量不会无控制增长。
-factory 与小类结合，能让测试只声明差异。
+这种拆分适合几种驱动方式真正有差别的场合。若只是时钟间隔从两拍变成三拍，给 driver 一个配置字段就够了。
 
 ---
 
-### 9.2.3 放弃建造强大 sequence 的想法
-把多个场景合进一个 sequence 后，常常要加很多配置项。
-- 正常包还是错误包。
-- 随机生成还是文件读取。
-- 单文件还是多文件。
-- 文件格式。
-- 是否写出发送内容。
-- 长中短包阈值。
-- 各长度发送比例。
-- 是否插入包序号。
-- 是否执行特殊同步。
-结果是：
-- 分支过多。
-- 参数组合难以验证。
-- 用户必须理解全部选项。
-- 文档与代码容易不同步。
-- 修改一处可能影响无关模式。
-推荐拆分：
+### 9.2.3 放弃建造强大sequence的想法
+
+假设原来的发包序列只产生随机包。后来又要从文件回放，还要指定长短包的比例。把它们做成同一组开关后，就有了一个难回答的问题。文件里的包长已经定了，这时配置的长短包比例还要生效吗？
+
+可以把文件回放和随机生成分开，再按测试需要选用。
 
 ```text
 normal_sequence
@@ -448,7 +309,7 @@ short_packet_sequence
 mixed_length_sequence
 ```
 
-复杂场景通过嵌套或 virtual sequence 组合：
+比如想先跑正常流量，再送一组 CRC 错包，父序列只需要安排两者的先后顺序。
 
 ```systemverilog
 virtual task body();
@@ -459,53 +320,41 @@ virtual task body();
 endtask
 ```
 
-拆分原则：
-- 名称能表达测试意图。
-- 参数数量保持可理解。
-- 每个 sequence 可独立运行。
-- 共享发送逻辑放在基类 task。
-- 不为每个微小数值差异新建类。
+同样的正常流量，今天发十包、明天发二十包，给 `normal_sequence` 一个包数参数就够了。两次测试仍然可以用同一个类。
 
 ---
 
 ## 9.3 参数化的类
 
 ### 9.3.1 参数化类的必要性
-参数化类把“算法结构”与“所处理的类型或位宽”分离。
-UVM sequence：
+
+第 6 章既用过传报文的 sequence，也用过发送读请求、接收读响应的 sequence。两者都有 `start_item`、`finish_item` 和响应机制，差别主要在传递的对象类型。看看 UVM 基类声明里的两个参数。
 
 ```systemverilog
 virtual class uvm_sequence #(
     type REQ = uvm_sequence_item,
     type RSP = REQ
 ) extends uvm_sequence_base;
+    // 这里只看类型参数，省略库中的方法。
+endclass
 ```
 
-用户指定 transaction 类型：
+如果总线的请求和响应都用 `bus_transaction`，只填第一个参数就可以了。
 
 ```systemverilog
 class bus_sequence extends uvm_sequence #(
     bus_transaction
 );
+endclass
 ```
 
-适合参数化的对象：
-- 总线地址宽度。
-- 总线数据宽度。
-- transaction 类型。
-- TLM 传输类型。
-- driver/sequencer 的 REQ/RSP 类型。
-- 通道数量等真正影响静态结构的常量。
-不必参数化：
-- 普通开关。
-- 运行时可变化的测试参数。
-- 与静态类型无关的数值。
-- 只在单一项目中固定不变的无意义参数。
-运行时选项更适合配置对象。
+第二个参数 `RSP` 默认等于 `REQ`。若总线使用独立的响应类型，就写成 `uvm_sequence#(bus_request, bus_response)`。
+
+同样，地址线从 16 根变到 32 根，字段声明和接口类型都要跟着变，适合用参数描述。一次测试发几包、是否检查 CRC 可以在运行时决定，用配置对象保存就行。
 
 ---
 
-### 9.3.2 UVM 对参数化类的支持
+### 9.3.2 UVM对参数化类的支持
 
 **参数化 transaction**
 
@@ -546,7 +395,7 @@ interface bus_if #(
 endinterface
 ```
 
-config_db 的类型参数必须完全一致：
+假设顶层的接口实例叫 `vif`。把虚接口类型起个别名，设置和读取时共用这个别名，就能避免两边的位宽写得不一样。
 
 ```systemverilog
 typedef virtual bus_if #(16, 32) bus_vif_t;
@@ -558,7 +407,7 @@ uvm_config_db #(bus_vif_t)::set(
 );
 ```
 
-获取：
+driver 里取得接口时也使用 `bus_vif_t`。
 
 ```systemverilog
 bus_vif_t vif;
@@ -580,11 +429,15 @@ class bus_sequencer #(
     `uvm_component_param_utils(
         bus_sequencer #(ADDR_WIDTH, DATA_WIDTH)
     )
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
 endclass
 ```
 
 **factory 与默认参数**
-教材强调，使用参数化类的 factory `type_id` 时应显式写出参数。
+
+如果测试需要地址 16 位、数据 32 位的 agent，声明和创建时都把这组参数写出来。
 
 ```systemverilog
 bus_agent #(16, 32) bus_agt;
@@ -594,8 +447,7 @@ bus_agt = bus_agent #(16, 32)::type_id::create(
 );
 ```
 
-不要依赖省略参数后 factory 自动推断默认特化。
-参数化类的每一种特化都是不同类型：
+即使它们都叫 `bus_agent`，这三种特化也属于不同类型。
 
 ```text
 bus_agent #(16, 32)
@@ -609,7 +461,8 @@ factory override 也必须针对相同参数化基类的兼容派生类型。
 
 ## 9.4 模块级到芯片级的代码重用
 
-### 9.4.1 基于 env 的重用
+### 9.4.1 基于env的重用
+
 假设芯片由 A、B、C 三个模块串联。
 模块级验证时，每个模块有自己的输入 active agent 和输出 monitor。
 
@@ -620,17 +473,17 @@ module env
              +------ model/scb --------+
 ```
 
-芯片级连接后，A 的输出就是 B 的输入，B 的输出就是 C 的输入。
-若完整保留每个模块的 input monitor，会重复监测同一接口。
-两种复用方案：
-1. 内部模块 input agent 改为 passive。
-2. 取消冗余 input agent，由上游 env 的 analysis port 向下游 model 供数。
-教材更推荐第二种，因为能减少重复 monitor 并加强模块间接口检查。
+芯片里，A 的输出直接接 B 的输入，B 的输出再接 C 的输入。B、C 的输入信号已经有人驱动了。保留模块级的主动 driver，就可能让两边同时驱动同一根线。
+
+需要独立观察内部接口时，可以把 B、C 的输入 agent 改为 passive。若上下游看到的是完全相同的一笔传输，也可以去掉下游的输入 agent，把上游 monitor 的结果直接交给下游的参考模型。下面采用第二种做法。如果中间有仲裁、过滤或位宽转换，就要重新确认两边的事务能否一一对应。
 
 **可复用模块 env**
 
 ```systemverilog
 class block_env extends uvm_env;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(block_env)
     bit in_chip;
     uvm_analysis_port   #(my_transaction) ap;
@@ -641,6 +494,7 @@ class block_env extends uvm_env;
     function void build_phase(uvm_phase phase);
         super.build_phase(phase);
         output_agt = my_agent::type_id::create("output_agt", this);
+        output_agt.is_active = UVM_PASSIVE;
         model_fifo = new("model_fifo", this);
         if (!in_chip) begin
             // 模块级：自己驱动和监测输入。
@@ -664,7 +518,7 @@ class block_env extends uvm_env;
 endclass
 ```
 
-芯片 env 组合：
+在芯片环境里，A 仍然连接外部输入，B 和 C 则从前一级接收数据。
 
 ```systemverilog
 function void chip_env::build_phase(uvm_phase phase);
@@ -682,52 +536,34 @@ function void chip_env::connect_phase(uvm_phase phase);
 endfunction
 ```
 
-收益：
-- 消除重复 monitor。
-- 下游模型直接检查上游实际输出。
-- 模块 env 仍能独立用于 block-level。
-- 芯片层只负责组合，不复制模块内部逻辑。
+把 `env_b.in_chip` 置 1 之后，B 不创建输入 driver，A 的输出 monitor 通过 `env_a.ap` 把事务送进 B 的 `model_fifo`。B 原有的参考模型仍然从这个 FIFO 取输入。C 也用同样的方法接在 B 后面。
 
-**`in_chip` 的设计建议**
-教材直接使用 bit 字段。
-工程中可使用配置对象，让模式在创建前确定：
-
-```systemverilog
-block_env_cfg cfg;
-cfg.in_chip = 1;
-```
-
-因为 `in_chip` 影响组件是否创建，必须在 block env 的 build 判断前设置。
+`in_chip` 的赋值放在父组件 build 中，因为子组件自己的 `build_phase` 稍后就要据此决定创建哪些组件。等到 `connect_phase` 才改，input agent 已经建出来了。
 
 ---
 
 ### 9.4.2 寄存器模型的重用
-模块级和芯片级的配置总线拓扑通常不同。
-模块级：
+
+在模块级测试中，A、B、C 都能独立驱动自己的配置总线。
 
 ```text
 block bus agent -> block register interface
 ```
 
-芯片级：
+接到芯片级后，三个模块可能共用一个总线入口。
 
 ```text
 chip bus agent -> interconnect -> A/B/C register interface
 ```
 
-因此 bus agent 不宜固化在可复用 block env 内。
-模块级专用 bus agent 可放在 base_test；芯片级由 chip env/test 创建总线 agent。
-同理，root register model 不宜固定在 block env 中。
-block env 只保存本模块寄存器模型指针：
+因此，模块测试可以在 `base_test` 里创建专用的 bus agent，芯片测试则使用顶层的共享 agent。原来的 `block_env` 保留一个寄存器模型句柄。
 
 ```systemverilog
-class block_env extends uvm_env;
-    reg_model p_rm;
-endclass
+// 加到上一节的 block_env 类中
+reg_model p_rm;
 ```
 
-模块级 test 创建 block model 并赋值。
-芯片级建立组合寄存器模型：
+单测 B 时，test 把单独创建的模型交给 B。到了芯片里，先把三个模块的模型接到同一张顶层地址表里。
 
 ```systemverilog
 class chip_reg_model extends uvm_reg_block;
@@ -745,23 +581,20 @@ class chip_reg_model extends uvm_reg_block;
         a_rm = reg_model::type_id::create("a_rm");
         a_rm.configure(this, "A");
         a_rm.build();
-        a_rm.lock_model();
         default_map.add_submap(a_rm.default_map, 16'h0000);
         b_rm = reg_model::type_id::create("b_rm");
         b_rm.configure(this, "B");
         b_rm.build();
-        b_rm.lock_model();
         default_map.add_submap(b_rm.default_map, 16'h4000);
         c_rm = reg_model::type_id::create("c_rm");
         c_rm.configure(this, "C");
         c_rm.build();
-        c_rm.lock_model();
         default_map.add_submap(c_rm.default_map, 16'h8000);
     endfunction
 endclass
 ```
 
-芯片层创建并分发子模型指针：
+在顶层把三个子模型的句柄分别交给对应的 env。
 
 ```systemverilog
 chip_rm = chip_reg_model::type_id::create("chip_rm");
@@ -774,14 +607,9 @@ env_b.p_rm = chip_rm.b_rm;
 env_c.p_rm = chip_rm.c_rm;
 ```
 
-芯片级只增加：
-- 顶层 map。
-- 子 block 地址偏移。
-- 芯片层 HDL path。
-- 统一 bus sequencer/adapter 绑定。
-模块寄存器定义本身无需复制。
+以 B 的 `invert` 为例，模块内偏移仍是 `'h9`，在芯片里的基址是 `16'h4000`。若使用相同的编址单位，芯片级访问地址就是 `16'h4009`。调用处仍然写 `env_b.p_rm.invert.write(...)`，由顶层 map 完成地址转换。根 map 需要绑定芯片级总线 sequencer 和 adapter。
 
-**层次所有权原则**
+**模块和芯片各自创建的对象**
 
 | 资源 | 推荐所有者 |
 |------|------------|
@@ -794,21 +622,17 @@ env_c.p_rm = chip_rm.c_rm;
 
 ---
 
-### 9.4.3 virtual sequence 与 virtual sequencer
-模块级 virtual sequencer 往往包含模块测试专用资源。
-例如内部模块 B 的模块级 virtual sequencer 可能同时保存：
-- B 输入 sequencer。
-- B 配置寄存器模型。
-- 模块级专用同步对象。
-到了芯片级，B 的输入不再由独立 driver 驱动，因此该 virtual sequencer 不再存在。
-教材建议：
-- 模块级 virtual sequencer 不必固化在 block env 中。
-- 在模块 base_test 中创建模块级 virtual sequencer。
-- 芯片级建立自己的 virtual sequencer。
-芯片有多个边界输入时：
+### 9.4.3 virtual sequence与virtual sequencer
+
+单测 B 时，virtual sequencer 可以同时保存 B 的输入 sequencer 和配置寄存器模型。把 B 接到 A 后面，输入从芯片内部来，原先负责发包的 sequencer 已经不在了。此时再启动原来的 virtual sequence，就算寄存器能写，数据也发不出去。
+
+模块测试把原来的 virtual sequencer 留在自己的 `base_test` 里。芯片测试则从真正能发包的边界接口重新组织。假设除了 A，芯片边界还有 D、F 两个输入，可以把这三路和顶层寄存器模型放在一起。
 
 ```systemverilog
 class chip_virtual_sequencer extends uvm_sequencer;
+    function new(string name, uvm_component parent);
+        super.new(name, parent);
+    endfunction
     `uvm_component_utils(chip_virtual_sequencer)
     a_sequencer p_a_sqr;
     d_sequencer p_d_sqr;
@@ -817,10 +641,13 @@ class chip_virtual_sequencer extends uvm_sequencer;
 endclass
 ```
 
-芯片级 virtual sequence 复用模块普通 sequence：
+连接好这几个句柄，就可以在芯片级的 virtual sequence 里并行启动原先给 A、D、F 写的普通序列。
 
 ```systemverilog
 class chip_vseq extends uvm_sequence;
+    function new(string name = "chip_vseq");
+        super.new(name);
+    endfunction
     `uvm_object_utils(chip_vseq)
     `uvm_declare_p_sequencer(chip_virtual_sequencer)
     virtual task body();
@@ -836,45 +663,42 @@ class chip_vseq extends uvm_sequence;
 endclass
 ```
 
-注意应分别传入 `a_seq`、`d_seq`、`f_seq`，不能因复制代码把三个分支都写成同一句柄。
+三个分支使用各自的 sequence 实例，分别送往 A、D、F 的真实 sequencer。内部 B、C 的数据则通过芯片连线到达。
 
-**哪些 sequence 容易跨层重用**
-可直接复用：
-- 边界接口上的普通 transaction sequence。
-- 不依赖模块 virtual sequencer 类型的原子 sequence。
-- 通过显式寄存器模型句柄工作的配置 sequence。
-难以直接复用：
-- 用 `uvm_declare_p_sequencer(module_virtual_sequencer)` 强绑定模块层次的 virtual sequence。
-- 直接引用模块 test 层句柄的 sequence。
-- 假设模块级 driver 一定存在的 sequence。
+**复用寄存器配置序列**
 
-**可复用寄存器配置 sequence**
-不推荐强绑定 p_sequencer：
+下面这段序列只写一个开关，使用的却是模块 A 专用的 `a_virtual_sequencer`。若芯片级换了 sequencer 类型，`p_sequencer` 的类型转换就可能失败。
 
 ```systemverilog
 class a_cfg_seq extends uvm_sequence;
     `uvm_declare_p_sequencer(a_virtual_sequencer)
     virtual task body();
-        p_sequencer.p_rm.ctrl.write(status, 1);
+        uvm_status_e status;
+        p_sequencer.p_rm.invert.write(status, 1);
     endtask
 endclass
 ```
 
-推荐显式模型句柄：
+它实际需要的只有 A 的寄存器模型。把这个句柄直接传给序列，两级测试就能共用同一个 `body`。
 
 ```systemverilog
 class a_cfg_seq extends uvm_sequence;
+    function new(string name = "a_cfg_seq");
+        super.new(name);
+    endfunction
     `uvm_object_utils(a_cfg_seq)
-    a_reg_model p_rm;
+    reg_model p_rm;
     virtual task body();
+        uvm_status_e status;
         if (p_rm == null)
             `uvm_fatal("RAL", "p_rm is null")
-        p_rm.ctrl.write(status, 1, UVM_FRONTDOOR);
+        p_rm.invert.write(status, 1, UVM_FRONTDOOR);
+        if (status != UVM_IS_OK) `uvm_error("RAL", "invert write failed")
     endtask
 endclass
 ```
 
-模块级启动：
+单测时传入独立的模块模型。
 
 ```systemverilog
 cfg_seq = a_cfg_seq::type_id::create("cfg_seq");
@@ -882,7 +706,7 @@ cfg_seq.p_rm = module_rm;
 cfg_seq.start(null);
 ```
 
-芯片级启动：
+芯片级传入顶层模型中属于 A 的那个子模型。
 
 ```systemverilog
 cfg_seq = a_cfg_seq::type_id::create("cfg_seq");
@@ -890,55 +714,4 @@ cfg_seq.p_rm = chip_rm.a_rm;
 cfg_seq.start(null);
 ```
 
-配置 sequence 依赖的是 RAL 对象，不依赖数据 sequencer，因此可 `start(null)`。
-
-**通过名字查找 block**
-复杂芯片可使用 `find_block()`、`find_blocks()`、`get_blocks()` 或 `get_block_by_name()` 查找子模型。
-但显式传递句柄通常更清晰、更容易静态检查。
-
----
-
-## 9.5 可重用验证平台设计清单
-
-### 9.5.1 VIP 开发者应提供
-- 稳定 transaction 定义。
-- 可配置 active/passive agent。
-- 明确的 analysis port/export。
-- 配置对象而非散落全局变量。
-- 必要且命名清晰的 callback 点。
-- factory 注册和可覆盖 virtual 方法。
-- 不依赖具体 test 层次的 sequence。
-- 错误处理与调试日志。
-
-### 9.5.2 block env 不应硬编码
-- `uvm_test_top` 绝对路径。
-- 芯片级总线 agent。
-- 芯片 root register model。
-- 固定模块基地址。
-- 只在某个 test 存在的 virtual sequencer。
-- 外部模块内部句柄。
-
-### 9.5.3 从 block 到 chip 的迁移步骤
-1. 确认每个 agent 支持 active/passive。
-2. 为 env 暴露输入 export 和输出 analysis port。
-3. 删除芯片层重复 monitor。
-4. 由上游 env transaction 驱动下游 model。
-5. 把共享配置 bus agent 移到芯片层。
-6. 组合各模块 reg block 并设置 offset。
-7. 把子模型句柄分发给模块 env。
-8. 在芯片层新建 virtual sequencer。
-9. 复用边界普通 sequence。
-10. 重写系统级 virtual sequence 完成多接口协调。
-
-### 9.5.4 常见复用失败原因
-
-| 现象 | 根因 |
-|------|------|
-| env 放到芯片层后出现重复 transaction | 两个 monitor 观察同一接口 |
-| 内部模块仍在驱动 | agent 没有切换 passive 或移除 input driver |
-| 模块寄存器地址错误 | block model 固化了模块级基地址 |
-| 配置 sequence 无法启动 | 强绑定了不存在的模块 virtual sequencer |
-| callback 没执行 | 未注册、未 add 或安装时机太晚 |
-| 参数化 vif get 失败 | set/get 的参数特化不一致 |
-| factory override 失败 | 参数化类型或 create 方式不匹配 |
-| 万能 sequence 难维护 | 参数和分支数量失控 |
+`cfg_seq.start(null)` 之所以能工作，是因为这条 sequence 自己不向 sequencer 发送 item。它调用模型的 `write`，再由寄存器 map 使用已经绑定好的总线 sequencer 发出请求。换成要直接调用 `start_item` 发包的 sequence，就需要给它相应的 sequencer。

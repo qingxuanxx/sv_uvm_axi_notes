@@ -1,37 +1,4 @@
-# SystemVerilog 第 9 章学习笔记：功能覆盖率
-
-功能覆盖率记录验证计划中的哪些场景已经测到。例如，检查地址覆盖时，可以给 ROM、SRAM 和外设地址区间分别设置 `bins`，再从报告里找出还没访问到的区域。
-
----
-
-## 9.0 功能覆盖率的背景
-
-受约束随机测试 CRT 能在巨大状态空间中随机游走，但问题是：随机测试跑了很多次以后，怎么知道验证已经足够？
-
-覆盖率就是用来度量验证进度的指标。
-
-| 概念 | 作用 |
-|------|------|
-| 验证计划 | 列出要测试哪些设计特征 |
-| 覆盖率 | 度量这些特征是否被测试到 |
-| 覆盖率数据库 | 每次仿真结束后保存覆盖结果 |
-| 覆盖率报告 | 找出还没覆盖到的盲区 |
-| 覆盖率收敛 | 根据报告继续加种子、改约束或写定向测试 |
-
-覆盖率驱动验证的一般流程：
-
-1. 根据设计规范写验证计划。
-2. 在测试平台中加入覆盖点。
-3. 用不同随机种子多次运行测试。
-4. 合并覆盖率数据库。
-5. 查看哪些 bin 没命中。
-6. 优先增加随机种子。
-7. 如果增长变慢，再修改约束。
-8. 只有必要时才写定向测试。
-
-> **注意**：100% 覆盖率不等于没有 bug。它只表示你定义的覆盖目标都被触发过。
-
----
+# SystemVerilog 第9章 功能覆盖率
 
 ## 9.1 覆盖率的类型
 
@@ -60,50 +27,37 @@ module dff(
 endmodule
 ```
 
-这个 D 触发器漏掉了复位逻辑，但行覆盖率可能仍然是 100%。
-`reset_l` 末尾的 `_l` 通常表示低有效复位，也就是 `reset_l = 0` 时复位有效。
-敏感列表中写了 `negedge reset_l`，说明设计意图是：当 `reset_l` 从 1 变成 0 时，触发复位逻辑。
+假设规定低有效复位时 q 必须为 0。代码里的下降沿确实能唤醒进程，可一旦 d 为 1，q 仍然会取 1。每条赋值都执行过，缺失的复位分支却不会出现在“尚未执行的语句”列表里。把复位行为明确写出来以后，才有下面两条可检查的路径。
 
-但上面的代码虽然会被 `negedge reset_l` 触发，always 块内部却没有判断 `reset_l`：
 ```systemverilog
-q   <= d;
-q_l <= !d;
-```
-所以即使复位信号到来，电路仍然只是采样 `d` 和 `!d`，没有把输出恢复到固定复位值。
-
-正确写法应该显式写出复位分支。
-```systemverilog
-always @(posedge clk or negedge reset_l) begin   // [1] 异步复位 D 触发器
-    if (!reset_l) begin                          // [2] 复位：q=0, q_l=1
+always @(posedge clk or negedge reset_l) begin   // 异步复位 D 触发器
+    if (!reset_l) begin                          // 复位：q=0, q_l=1
         q   <= 1'b0;
         q_l <= 1'b1;
     end
-    else begin                                   // [3] 正常：q 跟随 d
+    else begin                                   // 正常：q 跟随 d
         q   <= d;
         q_l <= !d;
     end
 end
 ```
-也就是说，代码覆盖率可能只看到 `q <= d` 和 `q_l <= !d` 这些语句被执行过，却看不出“复位后进入已知状态”这个设计意图根本没有实现。
+
+拿 d=1 的情况做一次复位测试，就可以区分这两个版本。
 
 ---
 
 ### 9.1.2 功能覆盖率
 
-功能覆盖率针对设计规范和验证计划，而不是直接针对 RTL 代码。
-
-例如 D 触发器的验证计划不只要求“数据能被存储”，还应该要求“复位后进入已知状态”。
+对照 D 触发器的规格，可以从“数据是否存得进去”和“复位后能否进入已知状态”各列一组要求。功能覆盖用来确认激励和状态确实出现过，断言或检查器再核对该时刻的输出。
 
 | 覆盖类型 | 面向对象 | 能发现的问题 |
 |----------|----------|--------------|
 | 代码覆盖率 | RTL 实现 | 哪些代码没执行 |
 | 功能覆盖率 | 设计意图/验证计划 | 哪些功能没测试 |
 
-功能覆盖率也常叫规范覆盖率。
-
 ---
 
-### 9.1.3 漏洞率 Bug Rate
+### 9.1.3 漏洞率
 
 漏洞率是覆盖充分性的间接指标。
 
@@ -128,7 +82,7 @@ end
 | `cover property` | 记录某个信号序列是否出现 |
 | `covergroup` | 对数值、事务或表达式进行采样 |
 
-`cover property` 适合观测信号序列；`covergroup` 适合统计事务字段和抽象状态。
+例如想知道请求后第几拍收到应答，可以用 `cover property` 匹配一段波形。要分别统计读、写请求的包长，则可以把操作类型和长度放在同一个 `covergroup` 中。
 
 ---
 
@@ -136,32 +90,7 @@ end
 
 ### 9.2.1 收集信息而非数据
 
-功能覆盖率应该测量“有意义的设计状态”，而不是盲目测量所有数值。
-
-以 FIFO 为例，不应该试图覆盖所有读写指针组合，而应该关注边界状态。
-
-| 不推荐 | 推荐 |
-|--------|------|
-| 覆盖所有地址索引组合 | 覆盖 empty/full |
-| 覆盖所有计数值 | 覆盖 0、1、半满、满、满到空 |
-| 覆盖 32 位地址每个值 | 覆盖 memory 区、IO 区、边界地址 |
-
-```systemverilog
-covergroup FifoCov;                       // [1] 覆盖组：统计 FIFO 状态命中情况
-    coverpoint count {                    // [2] coverpoint：对 count 采样分 bin
-        bins empty      = {0};            // [3] bin：每个值/区间一个"桶"
-        bins one_entry  = {1};
-        bins half       = {[DEPTH/2-1 : DEPTH/2+1]};
-        bins full       = {DEPTH};
-    }
-
-    coverpoint empty;                     // [4] 也可直接采样信号
-    coverpoint full;
-endgroup
-```
-这个覆盖模型能回答“FIFO 是否测到空、满、半满等关键状态”，比统计所有 `rd_ptr`/`wr_ptr` 组合更有意义。
-
-更完整一点看，FIFO 的验证计划通常关心的是“状态”和“状态转换”。
+先看教材里的 FIFO。读指针和写指针各有很多取值，验证计划却常常关心两者反映出的状态。比如还差一个位置就满时，连续写两次会发生什么？可以把存储深度分成几组，再把读写请求和当时的深度一起记下来。
 
 | 覆盖目标 | 为什么重要 |
 |----------|------------|
@@ -172,19 +101,11 @@ endgroup
 | `empty => full` | 检查 FIFO 能从空填到满 |
 | `full => empty` | 检查 FIFO 能从满读到空 |
 
-不推荐的覆盖方式是把指针当成纯数据穷举。
-```systemverilog
-covergroup BadFifoCov;
-    coverpoint rd_ptr;                   // 可能产生大量 bin
-    coverpoint wr_ptr;                   // 可能产生大量 bin
-    cross rd_ptr, wr_ptr;                // 组合更多，报告很难分析
-endgroup
-```
-这个模型即使覆盖率低，也很难告诉你下一步该写什么测试；即使覆盖率高，也不代表 empty/full/overflow 等关键行为被测充分。
+假设 FIFO 深度为 8，用 `count` 表示时钟沿之前已经保存的元素数。先定义五种深度，再区分这一拍想读还是想写。这里用请求信号采样，哪怕写请求被拒绝，也要记下这次尝试。
 
-更推荐把覆盖点对齐到验证计划。
 ```systemverilog
-covergroup GoodFifoCov;
+localparam int DEPTH = 8;
+covergroup FifoCov with function sample(int count, bit wr_en, bit rd_en);
     coverpoint count {
         bins empty        = {0};
         bins almost_empty = {1};
@@ -196,71 +117,54 @@ covergroup GoodFifoCov;
     coverpoint wr_en;
     coverpoint rd_en;
 
-    // 关注危险组合：空读、满写、同周期读写
-    cross count, wr_en, rd_en {
-        bins empty_read = binsof(count.empty) && binsof(rd_en) intersect {1};
-        bins full_write = binsof(count.full)  && binsof(wr_en) intersect {1};
-        bins rw_same    = binsof(wr_en) intersect {1} && binsof(rd_en) intersect {1};
-    }
+    attempts: cross count, wr_en, rd_en;
 endgroup
 ```
-如果报告显示 `full_write` 没命中，下一步就很明确：需要写一个测试先把 FIFO 填满，再尝试写入。
 
-> **经验**：覆盖点数量太多，报告会变得不可读；覆盖模型应反映验证计划中的信息。
+例如在上升沿执行 `cg.sample(count, wr_en, rd_en);`。空、将空、中间、将满、满这五种深度分别和两位请求交叉，一共 20 种组合。若把采样条件写成 `wr_en && !full`，恰好会把“满时写”过滤掉。
+
+只看单独的覆盖点也容易误判。把读写同时发生和空闲先放到一边，再把五种深度简化成空、中间、满。假设目前只采到三次。
+
+| 操作 | 空 | 中间 | 满 |
+|---|---:|---:|---:|
+| 读 | 0 | 0 | 1 |
+| 写 | 1 | 1 | 0 |
+
+两种操作和三种深度分别都出现了，可六格中只填了三格。右下角的 0 表示还没测过 FIFO 满时继续写入的情况。接下来可以先写满，再多发一笔写请求，最后逐笔读回来，确认原有内容没有被覆盖。
 
 ---
 
-### 9.2.2 只测量会使用的内容
+### 9.2.2 只测量你将会使用到的内容
 
-功能覆盖率有仿真开销和数据库开销，所以不要测量自己不会分析的东西。
-
-| 应该测量 | 不应该测量 |
-|----------|------------|
-| 验证计划明确列出的功能点 | 没人会看的大范围数值 |
-| 边界条件、错误模式、协议组合 | 每个随机变量的所有可能取值 |
-| 会指导下一步测试修改的点 | 只为了让报告看起来很多的点 |
-```systemverilog
-covergroup AddrCov;
-    coverpoint addr {
-        bins boot_rom = {[32'h0000_0000 : 32'h0000_FFFF]};  // [1] 地址区间分 bin
-        bins sram     = {[32'h1000_0000 : 32'h1000_FFFF]};
-        bins io       = {[32'h2000_0000 : 32'h2000_FFFF]};
-        bins boundary = {32'h1000_0000, 32'h1000_FFFF};     // [2] 单独列出边界值
-    }
-endgroup
-```
-这样报告能直接告诉你 boot ROM、SRAM、IO 区和边界地址有没有被访问过，后续可以据此修改约束或补定向测试。
-
-例如一个简单 SoC 地址空间如下：
+地址总线有 32 位，若验证计划关心的是译码，就先按存储区域划分，再把首尾地址单列出来。下面按字节地址统计，每个区域的第一、最后一个字节都可以独立访问。
 
 | 地址范围 | 含义 | 应该覆盖什么 |
 |----------|------|--------------|
 | `0x0000_0000` - `0x0000_FFFF` | boot ROM | 普通访问、首地址、末地址 |
 | `0x1000_0000` - `0x1000_FFFF` | SRAM | 读写访问、对齐/非对齐边界 |
 | `0x2000_0000` - `0x2000_0FFF` | 外设寄存器 | 合法寄存器地址 |
+
 ```systemverilog
 covergroup BusAddrCov;
     coverpoint addr {
-        bins boot_rom_start = {32'h0000_0000};      // [1] 起始地址单独 bin
-        bins boot_rom_body  = {[32'h0000_0004 : 32'h0000_FFFB]};
-        bins boot_rom_end   = {32'h0000_FFFF};      // [2] 结束地址单独 bin
+        bins boot_rom_start = {32'h0000_0000};      // 起始地址单独 bin
+        bins boot_rom_body  = {[32'h0000_0001 : 32'h0000_FFFE]};
+        bins boot_rom_end   = {32'h0000_FFFF};      // 结束地址单独 bin
 
         bins sram_start     = {32'h1000_0000};
-        bins sram_body      = {[32'h1000_0004 : 32'h1000_FFFB]};
+        bins sram_body      = {[32'h1000_0001 : 32'h1000_FFFE]};
         bins sram_end       = {32'h1000_FFFF};
 
         bins io_regs        = {[32'h2000_0000 : 32'h2000_0FFF]};
-        bins illegal        = default;              // [3] default：未列出的值
+        bins unmapped = default;
     }
 
     coverpoint write;
-    cross addr, write;                              // [4] cross：组合覆盖率
+    cross addr, write;                              // cross：组合覆盖率
 endgroup
 ```
-如果覆盖报告显示 `illegal` 没有命中，说明没有测试非法地址访问；如果 `sram_end` 没有命中，说明边界地址还没测到。
-这类覆盖点可以直接指导下一步测试，而不是只让报告变厚。
 
-如果覆盖率报告不会被用来改进测试，就不应该收集这些覆盖率。
+`default` 可以记录落在所有显式范围以外的样本，但不计入普通覆盖率分母。若“访问保留地址并返回错误”本身就是测试目标，就为相应地址范围单独建仓，再用检查器核对错误响应。对只能做 4 字节对齐访问的接口，最后一个合法起始地址也要相应改成以 FFFC 结尾。
 
 ---
 
@@ -275,27 +179,7 @@ endgroup
 | 两者都高，但 bug 仍多 | 覆盖模型可能不够深入 | 增加危险组合覆盖 |
 | 覆盖率不再增长 | 当前随机策略到头 | 换种子、改约束、写定向测试 |
 
-举例说明：
-
-| 情况 | 例子 |
-|------|------|
-| 功能覆盖率高，代码覆盖率低 | 验证计划覆盖了 FIFO 普通读写和 empty/full，但 RTL 里还有 flush、overflow 分支从未执行 |
-| 代码覆盖率高，功能覆盖率低 | 读写代码都执行过，但功能覆盖显示 full、empty 到 full、full 到 empty 都没命中 |
-| 两者都高，但 bug 仍多 | 覆盖了读、写、empty、full，但没覆盖空读、满写、读写同时发生、reset 与传输同时发生 |
-| 覆盖率不再增长 | 随机跑很多种子仍停在 85%，说明当前约束很难打到剩余场景，需要改约束或写定向测试 |
-
-更具体的决策流程可以这样看：
-
-1. 先看功能覆盖率。
-   如果某些验证计划中的 bin 没命中，优先补这些场景。
-2. 再看代码覆盖率。
-   如果 RTL 中有分支从未执行，检查验证计划是否漏了对应功能。
-3. 再看 bug 趋势。
-   如果覆盖率很高但 bug 还很多，说明覆盖点可能太浅，只覆盖了表面状态。
-4. 最后看覆盖率增长曲线。
-   如果增加随机种子也不增长，就不要继续盲目跑随机，应改约束或写定向测试。
-
-例如 FIFO 覆盖报告如下：
+例如项目组准备结束 FIFO 测试，拿到了以下几行报告。先把每个没测到的点对应到一条设计要求，再考虑该补用例还是修正采样。
 
 | 覆盖项 | 命中情况 | 判断 | 下一步 |
 |--------|----------|------|--------|
@@ -305,15 +189,13 @@ endgroup
 | `rw_same` | hit | 同周期读写测到了 | 保持 |
 | `overflow branch` 代码覆盖 | miss | RTL overflow 分支没执行 | 补满写测试，并检查验证计划是否包含 overflow |
 
-这个例子说明，覆盖率报告的价值不在于数字本身，而在于把“下一步该测什么”说清楚。
-
 ---
 
 ## 9.3 功能覆盖率的简单例子
 
-### 9.3.1 covergroup 和 coverpoint
+以八端口交换机为例，把报文简化成数据和一个 3 位端口号，看看仿真器怎样把每次随机得到的值记下来。
 
-`covergroup` 是一组在同一时刻采样的覆盖点；`coverpoint` 是具体要采样的变量或表达式。
+`covergroup` 把需要一起采样的覆盖点放在一组，每个 `coverpoint` 指出采样时看哪个变量或表达式。
 
 ```systemverilog
 program automatic test;
@@ -333,7 +215,7 @@ program automatic test;
 
         repeat (32) begin
             tr = new();
-            assert(tr.randomize());        // 产生随机 port
+            if (!tr.randomize()) $fatal(1, "No transaction");
             ck.sample();                   // 显式采样当前 tr.port
         end
     end
@@ -351,8 +233,6 @@ endprogram
 
 ---
 
-### 9.3.2 覆盖率报告怎么读
-
 覆盖率报告通常会列出每个 bin 的命中次数。
 
 | 报告项 | 含义 |
@@ -369,8 +249,6 @@ endprogram
 
 ## 9.4 覆盖组详解
 
-### 9.4.1 覆盖组放在哪里
-
 覆盖组可以定义在 module、program、interface 或 class 中。
 
 | 放置位置 | 适合场景 |
@@ -384,7 +262,9 @@ endprogram
 
 ---
 
-### 9.4.2 类里的 covergroup
+### 9.4.1 在类里定义覆盖组
+
+假设 monitor 每确认一笔传输就把事务放入信箱。想知道这些事务都经过哪些端口，可以把覆盖组定义在消费信箱的 `Transactor` 里。每取出一笔，先让 `tr` 指向它，再采样一次 `tr.port`。
 
 ```systemverilog
 class Transactor;
@@ -402,20 +282,15 @@ class Transactor;
 
     task main();
         forever begin
-            mbx_in.get(tr);               // 获取下一个事务
-            ifc.cb.port <= tr.port;        // 发送到 DUT
-            ifc.cb.data <= tr.data;
-            CovPort.sample();             // 事务送出后采样
+            mbx_in.get(tr);
+            // 此信箱只接收输入监视器确认已传输的事务
+            CovPort.sample();
         end
     endtask
 endclass
 ```
 
-| 规则 | 说明 |
-|------|------|
-| covergroup 必须 `new()` | 忘记实例化时报告里不会出现该组 |
-| 采样时刻要正确 | 应等数据真正到达 DUT 或监视点 |
-| 命名要清楚 | 报告中靠名字定位覆盖项 |
+这里 `CovPort = new()` 和 `CovPort.sample()` 做的事不同。前者在类的构造函数中创建这个实例的嵌入式覆盖组，后者才把当前端口值记入统计。信箱里如果先后取出了端口号 2、1、2，端口 2 就应命中两次。
 
 ---
 
@@ -434,80 +309,11 @@ endclass
 
 ---
 
-### 9.5.1 显式调用 sample()
+最直观的做法是在已经确认有效的地方调用 `sample()`。例如上面每从信箱取到一笔被接收的报文，就采样一次。若这个信箱接在发生器后面，统计的就会变成计划发出的报文。两种统计都能用，含义要分开。
 
-`sample()` 适合在程序性代码中精确控制采样时刻。
+### 9.5.1 使用回调函数进行采样
 
-```systemverilog
-task send_one(Transaction tr);
-    drive_to_dut(tr);                     // 先把事务送到 DUT
-    CovPort.sample();                     // 再采样已发送事务
-endtask
-```
-
-`sample()` 的含义是：**现在立刻采样 covergroup 中所有 coverpoint 的当前值**。
-
-例如：
-```systemverilog
-covergroup CovPort;
-    coverpoint tr.port;
-endgroup
-
-task main();
-    forever begin
-        mbx.get(tr);                      // 取到新事务
-        drive_to_dut(tr);                 // 事务真正送出
-        CovPort.sample();                 // 采样当前 tr.port
-    end
-endtask
-```
-
-如果 `tr.port` 依次为 3、5、3、0，那么每次 `sample()` 都会记录一次当前值：
-
-| 调用次数 | 当前 `tr.port` | 覆盖结果 |
-|----------|----------------|----------|
-| 第 1 次 | 3 | port=3 命中 |
-| 第 2 次 | 5 | port=5 命中 |
-| 第 3 次 | 3 | port=3 命中次数增加 |
-| 第 4 次 | 0 | port=0 命中 |
-
-适用场景：
-
-| 场景 | 原因 |
-|------|------|
-| 事务完成时采样 | 采样点不一定对应简单时钟边沿 |
-| 一个覆盖组多个实例 | 每个实例可独立触发 |
-| 回调中采样 | 由 Driver/Monitor 的事件决定 |
-
-常见错误：
-
-| 错误 | 后果 |
-|------|------|
-| 在 `mbx.get(tr)` 之前采样 | 采到旧事务或空句柄 |
-| 在事务还没真正发送前采样 | 统计到 DUT 实际没收到的事务 |
-| 忘记 `CovPort = new()` | 覆盖组没有实例，无法采样 |
-
----
-
-### 9.5.2 使用回调采样
-
-第 8 章的回调机制很适合连接功能覆盖率。
-
-在 Driver 确认发送完成或 Monitor 确认接收完成时调用覆盖率回调，就能按实际传输的事务采样。
-
-流程：
-
-```text
-test 注册 coverage callback
-        |
-Driver 发送事务
-        |
-Driver 调用 post_tx(tr)
-        |
-coverage callback 采样 tr.port
-```
-
-如果 covergroup 直接采样 `post_tx(Transaction tr)` 的参数，容易混淆作用域。更稳妥的写法是让 covergroup 带采样参数。
+第 8 章的 Driver 在发完报文后会调用 `post_tx(tr)`。把覆盖率采样放在这个回调里，driver 就可以沿用原来的发送代码。回调拿到本次报文，再把句柄交给覆盖组的 `sample(tr)`。
 
 ```systemverilog
 class Driver_cbs_coverage extends Driver_cbs;
@@ -519,13 +325,13 @@ class Driver_cbs_coverage extends Driver_cbs;
         CovPort = new();                  // 创建覆盖组实例
     endfunction
 
-    virtual task post_tx(Transaction tr);
+    virtual task post_tx(ref Transaction tr);
         CovPort.sample(tr);               // 事务发送后采样当前事务
     endtask
 endclass
 ```
 
-在 test 中注册覆盖率回调：
+测试程序在启动发送之前，把这个回调对象放进 driver 的回调队列。
 
 ```systemverilog
 initial begin
@@ -543,36 +349,9 @@ initial begin
 end
 ```
 
-注册后，Driver 里通常会有类似逻辑：
+把回调挂在驱动完成的位置，适合统计发送端真正完成的事务。如果 driver 只提交请求就返回，仍要用监视器观察接口上的握手。在有多个监视器的环境中，还可以将同一个覆盖收集类分别实例化，收到哪个端口的事务就更新相应实例。
 
-```systemverilog
-task run();
-    Transaction tr;
-
-    forever begin
-        gen2drv.get(tr);
-        transmit(tr);                     // 真正发送到 DUT
-
-        foreach (cbs[i])
-            cbs[i].post_tx(tr);           // 发送后调用覆盖率回调
-    end
-endtask
-```
-
-为什么常放在 `post_tx()` 而不是 Generator 中采样？
-
-| 采样位置 | 问题或含义 |
-|----------|------------|
-| Generator 中采样 | 只能说明事务被生成，不代表真的送到 DUT |
-| Driver `pre_tx()` 中采样 | 如果后续被 drop，可能误认为已测试 |
-| Driver `post_tx()` 中采样 | 表示事务已经真实发送 |
-| Monitor 中采样 | 表示 DUT 接口上真实观察到了该事务 |
-
-> **经验**：覆盖率、记分板、功能统计都属于被动观察逻辑，通常比 mailbox 事务处理器更适合用 callback 接入。
-
----
-
-### 9.5.3 使用事件触发
+### 9.5.2 使用事件触发的覆盖组
 
 covergroup 可以直接绑定事件，当事件触发时自动采样。
 
@@ -584,143 +363,58 @@ covergroup CovPort @(trans_ready);
 endgroup
 ```
 
-这表示：每次执行 `-> trans_ready` 时，`CovPort` 自动采样一次。
-
-完整例子：
-
-```systemverilog
-event trans_ready;
-
-covergroup CovPort @(trans_ready);
-    coverpoint ifc.cb.port {
-        bins p0 = {0};
-        bins p1 = {1};
-        bins others = {[2:7]};
-    }
-endgroup
-
-initial begin
-    CovPort cg = new();
-
-    ifc.cb.port <= 3;
-    -> trans_ready;                       // 采样 port=3
-
-    ifc.cb.port <= 1;
-    -> trans_ready;                       // 采样 port=1
-end
-```
-
-执行流程：
-
-```text
-更新 ifc.cb.port
-        |
-触发 -> trans_ready
-        |
-covergroup 自动采样
-        |
-覆盖率数据库记录当前 port
-```
-
-如果已有事件准确表示采样时刻，事件触发比手动 `sample()` 更简洁。
-
-常见事件名可以是：
-
-| 事件 | 含义 |
-|------|------|
-| `trans_ready` | 事务字段已经准备好 |
-| `packet_done` | 一个 packet 已经接收完成 |
-| `write_done` | 一次写事务完成 |
-| `read_rsp_seen` | 读响应已经被观察到 |
-
-> **注意**：事件必须在数据稳定之后触发。否则 covergroup 可能采到旧值或中间值。
-
----
-
-### 9.5.4 使用 SVA 触发
-
-可以让断言序列触发事件，再由事件唤醒覆盖组。
+每次执行 `-> trans_ready` 时，`CovPort` 自动采样一次。
+这里 `trans_ready` 由采样者和发布者共享。先让 tr 指向已经收齐的报文，再触发事件。若两条线程一个负责更新字段、另一个负责触发事件，且它们在同一时刻无序执行，采到的可能还是上一笔。
 
 ```systemverilog
-module mem(simple_bus sb);
-    bit [7:0] data, addr;
-    event write_event;                    // SVA 检测到写操作后触发
+module port_coverage;
+    bit [2:0] port;
+    event trans_ready;
 
-    cover property
-        (@(posedge sb.clock) sb.write_ena == 1)
-        -> write_event;                   // 写使能出现时触发事件
+    covergroup Ports @(trans_ready);
+        coverpoint port;
+    endgroup
+
+    Ports cg = new();
+    initial begin
+        port = 3;
+        -> trans_ready;
+        #10;
+        port = 6;
+        -> trans_ready;
+    end
 endmodule
 ```
 
-上面的含义是：每个 `sb.clock` 上升沿检查 `sb.write_ena`。如果 `sb.write_ena == 1`，说明出现写操作，于是触发 `write_event`。
+这段示例只在两笔报文准备好时采样，不统计中间的空闲周期。若要统计每笔报文等待了多久，就在等待时逐拍计数，传输完成时把等待值和端口一起交给覆盖组。
 
-对使用握手的写接口，在握手完成时采样。
+### 9.5.3 使用SystemVerilog断言进行触发
 
-```systemverilog
-cover property
-    (@(posedge sb.clock) sb.valid && sb.ready && sb.write)
-    -> write_event;                       // 真正写握手发生时触发
-```
-
-这样可以避免在 `valid=1` 但 `ready=0` 时误采样。
+如果需要的条件本身就是一个时序序列，可以直接写成 cover property。例如统计“因为反压停了一拍，紧接着就完成传输”。
 
 ```systemverilog
-program automatic test(simple_bus sb);
-    covergroup Write_cg @($root.top.m1.write_event);
-        coverpoint $root.top.m1.data;     // 由 SVA 事件触发采样
-        coverpoint $root.top.m1.addr;
-    endgroup
-
-    Write_cg wcg;
-
-    initial begin
-        wcg = new();                      // 覆盖组仍然需要实例化
-        sb.write_ena <= 1;
-        #10000 $finish;
-    end
-endprogram
+stall_then_accept: cover property (
+  @(posedge clk) disable iff (!rst_n)
+  (valid && !ready) ##1 (valid && ready)
+);
 ```
 
-这种方式适合已有 SVA 能准确识别“事务结束”或“协议事件”的场景。
+这条序列命中，只说明相邻两拍符合条件。要保证等待过程中数据没有变化，还需要单独的断言。
 
-执行流程：
-
-```text
-posedge sb.clock
-        |
-SVA 检查协议条件
-        |
-条件成立，触发 write_event
-        |
-Write_cg 自动采样 data/addr
-        |
-覆盖率记录一次真实写操作
+```systemverilog
+hold_data: assert property (
+  @(posedge clk) disable iff (!rst_n)
+  valid && !ready |=> valid && $stable(data)
+);
 ```
 
-适合用 SVA 触发的场景：
-
-| 场景 | SVA 条件示例 | 采样内容 |
-|------|--------------|----------|
-| 写握手 | `valid && ready && write` | 写地址、写数据 |
-| 读响应 | `rsp_valid && rsp_ready` | 读数据、响应码 |
-| burst 结束 | `valid && ready && last` | burst 长度、结束状态 |
-| 错误响应 | `rsp_valid && rsp_err` | 错误类型、地址 |
-
-三种常见触发方式对比：
-
-| 方式 | 优点 | 风险 |
-|------|------|------|
-| 手动 `sample()` | 简单直接，容易控制 | 采样点散落在代码中 |
-| 事件触发 | 采样点集中，代码更干净 | 事件必须准确表示采样时刻 |
-| SVA 触发 | 协议事件识别准确 | 写法更复杂，层次路径要小心 |
-
-> **经验**：如果采样时刻能用一句程序代码明确表示，用 `sample()`；如果已有事件表示事务完成，用事件触发；如果采样时刻是复杂协议条件，用 SVA 触发。
+两条语句配在一起看很有用。如果 hold_data 从来没失败，但波形里连一次反压都没有，那它还没经受过真正的考验。若要区分“从没停顿”和“连续停顿到仿真结束”，还可以单独统计 `valid && !ready`。
 
 ---
 
-## 9.6 数据采样和 bins
+## 9.6 数据采样
 
-### 9.6.1 bin 的基本概念
+### 9.6.1 个体仓和总体覆盖率
 
 SystemVerilog 会为 coverpoint 创建 bin，bin 是覆盖率统计的基本单位。
 
@@ -731,7 +425,8 @@ SystemVerilog 会为 coverpoint 创建 bin，bin 是覆盖率统计的基本单�
 | hit | 某个 bin 被采样命中一次 |
 | 覆盖率 | 命中的 bin 数 / 总 bin 数 |
 
-例如 3 bit 的 `port` 取值范围是 0 到 7，默认会创建 8 个自动 bin。
+### 9.6.2 自动创建仓
+
 ```systemverilog
 bit [2:0] port;
 
@@ -740,7 +435,7 @@ covergroup CovPort;
 endgroup
 ```
 
-因为 `port` 是 3 bit，它的 domain 是 `{0,1,2,3,4,5,6,7}`。工具可能自动创建如下 bin：
+`port` 是 3 位变量，一共能表示 0～7。使用默认设置时，每个值各占一个仓。
 
 | 自动 bin | 覆盖的值 |
 |----------|----------|
@@ -750,7 +445,8 @@ endgroup
 | `...` | `...` |
 | `port[7]` | `port == 7` |
 
-如果采样过程如下：
+让端口依次取 3、5、3，每次赋值后采样一次。
+
 ```systemverilog
 CovPort ck = new();
 
@@ -764,7 +460,7 @@ port = 3;
 ck.sample();                             // port==3 的 bin 再命中一次
 ```
 
-那么覆盖情况可以理解为：
+三次采样只访问了两个不同的端口。
 
 | bin | 命中次数 |
 |-----|----------|
@@ -772,11 +468,11 @@ ck.sample();                             // port==3 的 bin 再命中一次
 | `port == 5` | 1 |
 | 其他 bin | 0 |
 
-总共有 8 个 bin，命中了 2 个不同的 bin，所以覆盖率是 `2/8 = 25%`。命中次数会记录 hit 数，但覆盖率通常看“有多少 bin 至少命中过一次”。
+8 个仓中有 2 个命中过，覆盖率为 `2/8 = 25%`。第二次采到 3，只增加这个仓的命中次数。若想要求每个端口多测几次，可以设置后文的 `option.at_least`。
 
 ---
 
-### 9.6.2 限制自动 bin 数量
+### 9.6.3 限制自动创建仓的数目
 
 `option.auto_bin_max` 用来限制自动创建 bin 的最大个数，默认通常是 64。
 
@@ -788,24 +484,9 @@ covergroup CovPort;
 endgroup
 ```
 
-也可以作用于整个 covergroup：
+假设 port 的宽度是 3 位，设置上限为 2 时，自动仓将多个数分到同一组。见过其中两个端口就可能把两个仓都填满。若计划要求端口 0 到 7 各出现一次，就应保留每个端口的独立仓。
 
-```systemverilog
-covergroup CovPort;
-    option.auto_bin_max = 2;              // 影响组内所有未手动分 bin 的覆盖点
-    coverpoint tr.port;
-    coverpoint tr.data;
-endgroup
-```
-
-| 优点 | 风险 |
-|------|------|
-| 报告更短 | 可能掩盖具体没覆盖的值 |
-| 大范围变量可控 | bin 太粗时覆盖率虚高 |
-
----
-
-### 9.6.3 对表达式采样
+### 9.6.4 对表达式进行采样
 
 coverpoint 可以采样表达式，但要特别注意表达式位宽。
 
@@ -824,13 +505,11 @@ covergroup CovLen;
 endgroup
 ```
 
-`len16` 可能因为表达式位宽不够，只得到 16 个自动 bin；加 `5'b0` 是为了把表达式扩展到更大位宽。
-
-> **注意**：表达式采样后一定要看报告，确认 bin 的范围和验证计划一致。
+例如头部长 7、载荷长 15，正确结果是 22。第一个表达式只有 4 位，得到 6。第二个表达式把计算宽度扩到 5 位，才容得下 22。但 5 位还可以表示 23 到 31，这些值不可能由上面的两个字段相加得到。
 
 ---
 
-### 9.6.4 用户自定义 bin
+### 9.6.5 使用用户自定义的仓发现漏洞
 
 自定义 bin 可以给有意义的范围命名，报告更容易读。
 
@@ -842,11 +521,11 @@ covergroup CovLen;
 endgroup
 ```
 
-如果误写成 `[0:23]`，报告会显示 `len_17` 一直没有命中，从而暴露“最大长度其实只有 22”的建模问题。
+这里 0 到 22 正好是所有可能的长度。若把范围写到 23，最后一项始终没有样本。再跑多少随机种子也不能产生超出字段范围的长度。
 
 ---
 
-### 9.6.5 命名覆盖点的 bin
+### 9.6.6 命名覆盖点的仓
 
 ```systemverilog
 covergroup CovKind;
@@ -866,11 +545,9 @@ endgroup
 | `bins hi[] = {[8:$]}` | 范围内每个值建独立 bin |
 | `bins misc = default` | 捕获剩余值 |
 
-> **经验**：自定义 bin 后，覆盖率只按你定义的 bin 计算，未列出的值会被忽略；通常建议加 `default` 防漏。
+若多个值归入同一个仓，报告只需要其中任何一个值满足命中门槛。用 `bins name[]` 则会为指定范围内的各个值分别建仓，查看报告时注意这个方括号。
 
 ---
-
-### 9.6.6 使用 `$` 表示范围边界
 
 `$` 在 bin 范围中表示该类型的最小或最大边界。
 
@@ -888,7 +565,7 @@ endgroup
 
 ---
 
-### 9.6.7 条件覆盖 iff / start / stop
+### 9.6.7 条件覆盖率
 
 `iff` 用来在某些条件下关闭覆盖采样，最常见的是复位期间不采样。
 
@@ -914,7 +591,7 @@ end
 
 ---
 
-### 9.6.8 枚举类型的 bin
+### 9.6.8 为枚举类型创建仓
 
 枚举类型会自动为每个枚举值创建 bin。
 
@@ -932,7 +609,7 @@ endgroup
 
 ---
 
-### 9.6.9 翻转覆盖率 Transition Coverage
+### 9.6.9 翻转覆盖率
 
 覆盖点不仅可以统计值是否出现，也可以统计值的转换。
 
@@ -944,7 +621,7 @@ covergroup CoverPort;
 endgroup
 ```
 
-更多写法：
+把采样值连起来，还可以描述下面这些相邻采样之间的变化。
 
 | 写法 | 含义 |
 |------|------|
@@ -953,13 +630,13 @@ endgroup
 | `(0 => 1[*3] => 2)` | 1 连续重复 3 次 |
 | `(0 => 1[*3:5] => 2)` | 1 连续重复 3 到 5 次 |
 
-> **注意**：transition 覆盖要求转换过程中的每个状态都被采样到。
+上面的 t1 把三种转移放进同一个仓，出现其中任意一种就能命中。要分别确认三条路径都走过，可以为它们各写一个独立的转移仓。相邻两次采样之间若有十拍空闲，报告里仍可能算一次连续转移。
 
 ---
 
-### 9.6.10 wildcard bin
+### 9.6.10 在状态和翻转中使用通配符
 
-`wildcard` 把 X、Z、? 当作通配符。
+`wildcard` 把模式里的 X、Z 和 `?` 当作通配位。例如只按端口的奇偶性分组时，保留最低位，高两位都可以取 0 或 1。
 
 ```systemverilog
 bit [2:0] port;
@@ -974,12 +651,12 @@ endgroup
 
 ---
 
-### 9.6.11 ignore_bins 和 illegal_bins
+### 9.6.11 忽略数值
 
-`ignore_bins` 表示这些值不参与覆盖率计算；`illegal_bins` 表示这些值一旦出现就是错误。
+如果当前配置只启用端口 0～5，可以把 6、7 从覆盖目标中排除。`ignore_bins` 不会因为采到了 6、7 而报错。
 
 ```systemverilog
-bit [2:0] low_ports_0_5;                  // 只允许 0 到 5
+bit [2:0] low_ports_0_5;
 
 covergroup CoverPort;
     coverpoint low_ports_0_5 {
@@ -987,6 +664,10 @@ covergroup CoverPort;
     }
 endgroup
 ```
+
+### 9.6.12 不合法的仓
+
+如果 6、7 表示规格明确禁止的端口，则可以改用下面的定义。
 
 ```systemverilog
 covergroup CoverPort;
@@ -1003,9 +684,9 @@ endgroup
 
 ---
 
-### 9.6.12 状态机覆盖率
+### 9.6.13 状态机的覆盖率
 
-可以手工用 covergroup 统计 FSM 状态和状态转移，但更推荐使用代码覆盖率工具自动提取 FSM 覆盖率。
+代码覆盖工具可以提取 RTL 里的状态和跳转路径。若规格还要求“超时之后从等待态回到空闲态”，就把超时条件和状态转换一起观察。单独一次 WAIT 到 IDLE 的转移也可能来自正常完成，无法区分两种原因。
 
 | 方法 | 优点 | 风险 |
 |------|------|------|
@@ -1016,7 +697,7 @@ endgroup
 
 ## 9.7 交叉覆盖率
 
-### 9.7.1 基本 cross
+### 9.7.1 基本的交叉覆盖率的例子
 
 交叉覆盖率用于同时统计多个覆盖点的组合。
 
@@ -1041,7 +722,7 @@ endgroup
 
 ---
 
-### 9.7.2 对交叉 bin 标号
+### 9.7.2 对交叉覆盖仓进行标号
 
 交叉覆盖会使用覆盖点中已有的 bin 名称，提高报告可读性。
 
@@ -1066,9 +747,9 @@ endgroup
 
 ---
 
-### 9.7.3 排除部分交叉 bin
+### 9.7.3 排除掉部分交叉覆盖仓
 
-交叉覆盖中可以用 `bins of` 和 `intersect` 排除不关心的组合。
+`binsof` 选中一个覆盖点或仓，`intersect` 再限定与给定取值范围有交集的仓。对于确认在当前配置下不适用的组合，可以定义交叉项的 `ignore_bins`。
 
 ```systemverilog
 covergroup CovPort;
@@ -1106,7 +787,7 @@ endgroup
 
 ---
 
-### 9.7.4 权重 option.weight
+### 9.7.4 从总体覆盖率的度量中排除掉部分覆盖点
 
 一个 covergroup 的总体覆盖率会综合 coverpoint 和 cross。可以用权重控制它们对总体的贡献。
 
@@ -1131,7 +812,7 @@ endgroup
 
 ---
 
-### 9.7.5 交叉覆盖的替代写法
+### 9.7.6 交叉覆盖的替代方式
 
 如果 cross 语法太复杂，可以把多个变量拼接成一个 coverpoint。
 
@@ -1155,7 +836,7 @@ endgroup
 
 ## 9.8 通用的覆盖组
 
-### 9.8.1 通过数值传递参数
+### 9.8.1 通过数值传递覆盖组参数
 
 covergroup 可以带参数，让同一份定义复用到不同范围。
 
@@ -1180,7 +861,7 @@ end
 
 ---
 
-### 9.8.2 通过引用传递参数
+### 9.8.2 通过引用传递覆盖组参数
 
 如果希望 covergroup 在仿真过程中持续采样某个变量，要用 `ref`。
 
@@ -1206,16 +887,36 @@ end
 
 ---
 
-## 9.9 覆盖率数据分析
+## 9.9 覆盖选项
 
-### 9.9.1 更多种子还是更多约束
+### 9.9.1 单个实例的覆盖率
 
-覆盖率没满时，优先顺序通常是：
+两个端口共用同一个覆盖组定义。端口 A 只发短包，端口 B 只发长包，若把命中信息合在一起看，可能看不出每个端口各缺了一种长度。需要分别验收时，给每个端口建立实例并保留实例统计。
 
-1. 继续使用更多随机种子。
-2. 加长测试运行时间。
-3. 增加或修改约束，把随机激励拉到盲区。
-4. 最后才写定向测试。
+```systemverilog
+covergroup PacketLen with function sample(int len);
+    option.per_instance = 1;
+    lengths: coverpoint len {
+        option.at_least = 3;
+        bins short_pkt = {[1:64]};
+        bins long_pkt  = {[65:1518]};
+    }
+endgroup
+```
+
+### 9.9.3 覆盖阈值
+
+这段代码给 lengths 设置了 `option.at_least = 3`。假设短包出现 80 次，长包只出现 2 次。两个仓都见过样本，但只有短包达到门槛，按这两个等权仓计算，覆盖率是 50%。再来一个长包，第二个仓才达标。
+
+### 9.9.5 覆盖率目标
+
+`option.goal` 规定目标百分比，`option.weight` 决定汇总时该项占多大比重。若某项要求每个端口都测到最长包，先去看各实例的实际命中记录。只调低目标值，原先缺失的测试仍然没有执行。
+
+---
+
+## 9.10 覆盖率数据的分析
+
+遇到空仓，先拿一条有代表性的波形核对采样条件。若已经出现目标操作，就查触发时机、位宽和分组边界。若没有发生，再回到激励和约束。
 
 | 报告现象 | 判断 |
 |----------|------|
@@ -1226,7 +927,7 @@ end
 
 ---
 
-### 9.9.2 分布不均和 solve before
+**为什么中间的长度总比两端更常见？**
 
 两个随机变量相加得到的长度，分布不一定均匀，类似两个骰子点数和中间值概率更大。
 
@@ -1251,20 +952,20 @@ constraint length {
 }
 ```
 
-`solve before` 不是赋值顺序，而是随机求解顺序提示。这里的意思是：先让求解器选择 `len`，再选择能满足 `len == hdr_len + payload_len` 的 `hdr_len` 和 `payload_len`。
+这里用 `solve before` 控制分布。先让求解器选择 `len`，再选择能满足 `len == hdr_len + payload_len` 的 `hdr_len` 和 `payload_len`。
 
 | 写法 | 随机分布倾向 |
 |------|--------------|
 | 只有 `len == hdr_len + payload_len` | `hdr_len`/`payload_len` 的组合更自然，中间 `len` 更容易出现 |
 | 加 `solve len before hdr_len, payload_len` | 先选择 `len`，让 `len` 的分布更接近均匀 |
 
-例如 `len=0` 只有 `0+0` 一种组合，但 `len=7` 可以由 `0+7`、`1+6`、`2+5` 等多种组合得到。不加 `solve before` 时，中间值更容易命中；加上后，边界长度更容易被随机打到。
+例如 `len=0` 只有 `0+0` 一种组合，`len=7` 却有 `0+7`、`1+6` 一直到 `7+0` 共 8 种。先在可行长度中选择 `len`，两端的长度就有更多机会出现。
 
-`dist` 不一定能解决这种问题，因为 `len` 仍然受等式约束影响。
+要判断是否真的改善，可以在相同的事务数下比较修改前后的长度分布，然后再看剩余空仓。
 
 ---
 
-## 9.10 仿真过程中查询覆盖率
+## 9.11 在仿真过程中进行覆盖率统计
 
 SystemVerilog 支持在仿真过程中查询覆盖率。
 
@@ -1272,7 +973,7 @@ SystemVerilog 支持在仿真过程中查询覆盖率。
 |------|------|
 | `$get_coverage()` | 查询所有覆盖组的总覆盖率 |
 | `CoverGroup::get_coverage()` | 查询某个覆盖组类型的覆盖率 |
-| `cg_inst.get_coverage()` | 查询某个覆盖组实例/类型相关覆盖率 |
+| `cg_inst.get_coverage()` | 通过实例查询所属类型的覆盖率 |
 | `cg_inst.get_inst_coverage()` | 查询单个实例覆盖率 |
 
 ```systemverilog
@@ -1288,4 +989,4 @@ initial begin
 end
 ```
 
-> **注意**：不要在同一次仿真里随意改变多个随机种子，否则 bug 难以复现。
+整体进度适合在仿真过程中观察趋势。若这次测试专门验证八个端口，结束条件还要看这八个端口对应的覆盖项，并等已经发出的事务全部完成比对。
